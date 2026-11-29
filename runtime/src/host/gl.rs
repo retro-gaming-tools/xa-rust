@@ -28,6 +28,9 @@ pub const TEXTURE_WRAP_S: u32 = 0x2802;
 pub const TEXTURE_WRAP_T: u32 = 0x2803;
 pub const TEXTURE_MAX_LEVEL: u32 = 0x813d;
 pub const TEXTURE_LOD_BIAS: u32 = 0x8501;
+/// From `GL_EXT_texture_filter_anisotropic` (core in 4.6), which nearly every 3.3 driver has.
+pub const TEXTURE_MAX_ANISOTROPY: u32 = 0x84fe;
+pub const MAX_TEXTURE_MAX_ANISOTROPY: u32 = 0x84ff;
 pub const REPEAT: i32 = 0x2901;
 pub const CLAMP_TO_EDGE: i32 = 0x812f;
 pub const TEXTURE0: u32 = 0x84c0;
@@ -146,7 +149,17 @@ functions! {
     draw_arrays "glDrawArrays" (u32, i32, i32);
     get_string "glGetString" (u32) -> *const u8;
     get_error "glGetError" () -> u32;
+    get_float "glGetFloatv" (u32, *mut f32);
 }
+
+/// The anisotropic filtering (`RECOMP_ANISOTROPY`, from `--anisotropy=N`): 1 is off, and the
+/// default is 16. The launcher has no row for it (user, 2026-11-27: always 16x).
+pub fn chosen_anisotropy() -> f32 {
+    std::env::var("RECOMP_ANISOTROPY").ok().and_then(|value| value.trim().parse::<f32>().ok()).unwrap_or(16.0).clamp(1.0, 16.0)
+}
+
+/// The chosen anisotropy, capped at what the driver offers. 1 (off) when the driver has none.
+static ANISOTROPY: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 
 impl Gl {
     /// A text the driver describes itself with, such as its renderer's name.
@@ -195,6 +208,22 @@ impl Gl {
                 return Err(String::from_utf8_lossy(&log[..written.max(0) as usize]).into_owned());
             }
             Ok(program)
+        }
+    }
+
+    /// Sets the bound texture's anisotropic filtering: the chosen level for a texture sampled
+    /// linearly between mip levels, and none for any other, so point-sampled textures stay sharp.
+    pub fn set_anisotropy(&self, mipmapped_linear: bool) {
+        let level = *ANISOTROPY.get_or_init(|| unsafe {
+            let mut most = 0.0f32;
+            (self.get_float)(MAX_TEXTURE_MAX_ANISOTROPY, &mut most);
+            while (self.get_error)() != 0 {} // INVALID_ENUM when the driver lacks it.
+            let level = if most >= 1.0 { chosen_anisotropy().min(most) } else { 1.0 };
+            crate::runlog::line(&format!("anisotropic filtering {level}x (driver offers {most}x)"));
+            level
+        });
+        if level > 1.0 {
+            unsafe { (self.tex_parameter_float)(TEXTURE_2D, TEXTURE_MAX_ANISOTROPY, if mipmapped_linear { level } else { 1.0 }) };
         }
     }
 

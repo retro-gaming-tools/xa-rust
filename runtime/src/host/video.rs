@@ -10,6 +10,7 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::{Duration, Instant};
 
 mod dialog;
+mod menu_art;
 pub mod controls;
 pub mod menu;
 
@@ -232,6 +233,8 @@ pub struct Video {
     warp_mouse: unsafe extern "C" fn(Pointer, f32, f32),
     create_texture: unsafe extern "C" fn(Pointer, u32, c_int, c_int, c_int) -> Pointer,
     update_texture: unsafe extern "C" fn(Pointer, *const c_void, *const c_void, c_int) -> bool,
+    destroy_texture: unsafe extern "C" fn(Pointer),
+    set_texture_blend: unsafe extern "C" fn(Pointer, u32) -> bool,
     render_clear: unsafe extern "C" fn(Pointer) -> bool,
     render_texture: unsafe extern "C" fn(Pointer, Pointer, *const c_void, *const c_void) -> bool,
     render_present: unsafe extern "C" fn(Pointer) -> bool,
@@ -353,6 +356,8 @@ impl Video {
                 warp_mouse: symbol(library, "SDL_WarpMouseInWindow"),
                 create_texture,
                 update_texture: symbol(library, "SDL_UpdateTexture"),
+                destroy_texture: symbol(library, "SDL_DestroyTexture"),
+                set_texture_blend: symbol(library, "SDL_SetTextureBlendMode"),
                 render_clear: symbol(library, "SDL_RenderClear"),
                 render_texture: symbol(library, "SDL_RenderTexture"),
                 render_present: symbol(library, "SDL_RenderPresent"),
@@ -752,7 +757,12 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
             gamepad::set_axis(cpu, event.0[20], value as f32 / i16::MAX as f32);
         }
         kind @ (EVENT_GAMEPAD_BUTTON_DOWN | EVENT_GAMEPAD_BUTTON_UP) => {
-            gamepad::set_button(cpu, event.0[20], kind == EVENT_GAMEPAD_BUTTON_DOWN);
+            let down = kind == EVENT_GAMEPAD_BUTTON_DOWN;
+            // A button the player made a hotkey does that and doesn't reach the game.
+            if run_hotkey(cpu, crate::host::hotkeys::action(crate::host::hotkeys::pad(event.0[20])), down) {
+                return;
+            }
+            gamepad::set_button(cpu, event.0[20], down);
         }
         kind @ (EVENT_KEY_DOWN | EVENT_KEY_UP) => {
             let key = event.u32_at(28);
@@ -771,20 +781,7 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 cpu.host.alt_alone = false;
             }
             // The port's own keys, as the launcher's "Hotkeys..." page set them.
-            let hotkey = crate::host::hotkeys::action(key);
-            if hotkey == Some(crate::host::hotkeys::STATS) {
-                if down {
-                    toggle_stats(cpu);
-                }
-                return;
-            }
-            if hotkey == Some(crate::host::hotkeys::FULLSCREEN) {
-                if down {
-                    if let Some(video) = cpu.host.video.as_mut() {
-                        video.fullscreen = !video.fullscreen;
-                        unsafe { (video.set_fullscreen)(video.window, video.fullscreen) };
-                    }
-                }
+            if run_hotkey(cpu, crate::host::hotkeys::action(key), down) {
                 return;
             }
             cpu.host.input.key(event.u32_at(24), down);
@@ -805,6 +802,27 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
         }
         _ => {}
     }
+}
+
+/// Does what a hotkey (a key or controller button the launcher's "Hotkeys..." page set)
+/// stands for, on its press. True when it was one, so the game doesn't get it.
+fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
+    use crate::host::hotkeys;
+    let Some(hotkey) = hotkey else { return false };
+    if !down {
+        return true;
+    }
+    match hotkey {
+        hotkeys::STATS => toggle_stats(cpu),
+        hotkeys::FULLSCREEN => {
+            if let Some(video) = cpu.host.video.as_mut() {
+                video.fullscreen = !video.fullscreen;
+                unsafe { (video.set_fullscreen)(video.window, video.fullscreen) };
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Reads input and shows the current frame, at most once per display refresh.

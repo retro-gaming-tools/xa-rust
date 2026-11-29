@@ -81,7 +81,8 @@ fn printable(text: &str) -> CString {
     CString::new(text.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect::<String>()).unwrap()
 }
 
-fn layout(title: &str, text: &str) -> Layout {
+/// With no second label, the box is a message with one button in the middle.
+fn layout(title: &str, text: &str, single: bool) -> Layout {
     let columns = ((PANEL_WIDTH - 2.0 * PADDING) / GLYPH) as usize;
     let wrapped = wrap(text, columns);
     let title_height = GLYPH * TITLE_SCALE;
@@ -98,15 +99,12 @@ fn layout(title: &str, text: &str) -> Layout {
         .collect();
     let button_top = text_top + wrapped.len() as f32 * LINE + PADDING;
     let first = centre - BUTTON_GAP / 2.0 - BUTTON_WIDTH;
-    Layout {
-        panel: [left, top, PANEL_WIDTH, height],
-        title: ((centre - title_width / 2.0).max(left + PADDING), top + PADDING),
-        lines,
-        buttons: [
-            [first, button_top, BUTTON_WIDTH, BUTTON_HEIGHT],
-            [centre + BUTTON_GAP / 2.0, button_top, BUTTON_WIDTH, BUTTON_HEIGHT],
-        ],
-    }
+    let buttons = if single {
+        [[centre - BUTTON_WIDTH / 2.0, button_top, BUTTON_WIDTH, BUTTON_HEIGHT], [0.0; 4]]
+    } else {
+        [[first, button_top, BUTTON_WIDTH, BUTTON_HEIGHT], [centre + BUTTON_GAP / 2.0, button_top, BUTTON_WIDTH, BUTTON_HEIGHT]]
+    };
+    Layout { panel: [left, top, PANEL_WIDTH, height], title: ((centre - title_width / 2.0).max(left + PADDING), top + PADDING), lines, buttons }
 }
 
 fn inside(rect: &[f32; 4], x: f32, y: f32) -> bool {
@@ -150,6 +148,9 @@ impl Video {
                 (self.debug_text)(r, *x, *y, line.as_ptr());
             }
             for (index, rect) in layout.buttons.iter().enumerate() {
+                if rect[2] == 0.0 {
+                    continue;
+                }
                 let chosen = index == selected;
                 if chosen {
                     (self.set_color)(r, 230, 180, 70, 255);
@@ -175,6 +176,100 @@ impl Video {
     }
 }
 
+/// Where the menus' art is: in the game folder, or on the disc.
+const MENU_ART: [&str; 2] = ["DATA\\MENU\\GFX\\", "D:\\EXTREME\\DATA\\MENU\\GFX\\"];
+
+/// The box in the look of the game's menus (`menu_art`), one picture for
+/// each answer chosen, or None when the game's art can't be read.
+struct ArtBox {
+    textures: [Pointer; 2],
+    place: [f32; 4],
+    buttons: [[f32; 4]; 2],
+}
+
+fn read_menu_art(cpu: &Cpu, name: &str) -> Option<Vec<u8>> {
+    MENU_ART.iter().find_map(|folder| std::fs::read(crate::host::game_path(cpu, &format!("{folder}{name}"))).ok())
+}
+
+impl Video {
+    fn art_box(&self, art: &menu_art::MenuArt, title: &str, text: &str, labels: [&str; 2]) -> Option<ArtBox> {
+        let mut textures = [std::ptr::null_mut(); 2];
+        let mut drawn = None;
+        for (selected, slot) in textures.iter_mut().enumerate() {
+            let box_drawn = menu_art::draw(art, title, text, labels, selected);
+            let image = &box_drawn.image;
+            unsafe {
+                let texture = (self.create_texture)(self.renderer, PIXELFORMAT_ARGB8888, TEXTUREACCESS_STATIC, image.width as c_int, image.height as c_int);
+                if texture.is_null() {
+                    return None;
+                }
+                (self.update_texture)(texture, std::ptr::null(), image.pixels.as_ptr() as *const c_void, (image.width * 4) as c_int);
+                (self.set_texture_blend)(texture, BLEND_ALPHA);
+                *slot = texture;
+            }
+            drawn = Some(box_drawn);
+        }
+        let drawn = drawn?;
+        Some(ArtBox { textures, place: drawn.place, buttons: drawn.buttons })
+    }
+
+    /// A small white arrow with a dark edge, as the game's own pointer
+    /// (drawn here, not taken from the game), its tip at `x`, `y`.
+    fn draw_pointer(&self, x: f32, y: f32) {
+        const ROWS: usize = 12;
+        unsafe {
+            let r = self.renderer;
+            for (colour, grow) in [((0u8, 0u8, 0u8), 1.0f32), ((255, 255, 255), 0.0)] {
+                (self.set_color)(r, colour.0, colour.1, colour.2, 255);
+                for row in 0..ROWS {
+                    // The arrow widens a pixel a row, to 8, and its last
+                    // rows narrow into the tail.
+                    let width = if row < 9 { row as f32 + 1.0 } else { 3.0 };
+                    let left = if row < 9 { 0.0 } else { (row - 7) as f32 };
+                    let rect = [x + left - grow, y + row as f32 - grow, width + 2.0 * grow, 1.0 + 2.0 * grow];
+                    (self.fill_rect)(r, rect.as_ptr());
+                }
+            }
+        }
+    }
+
+    fn draw_art(&self, art: &ArtBox, selected: usize, pointer: Option<(f32, f32)>) {
+        unsafe {
+            let r = self.renderer;
+            if self.gl.is_some() {
+                self.clear_overlay();
+            } else {
+                (self.set_color)(r, 0, 0, 0, 255);
+                (self.render_clear)(r);
+                (self.render_texture)(r, self.texture, std::ptr::null(), std::ptr::null());
+            }
+            (self.set_blend)(r, BLEND_ALPHA);
+            (self.set_color)(r, 0, 0, 0, 150);
+            let whole = [0.0, 0.0, WIDTH as f32, HEIGHT as f32];
+            (self.fill_rect)(r, whole.as_ptr());
+            (self.render_texture)(r, art.textures[selected], std::ptr::null(), art.place.as_ptr() as *const c_void);
+            if let Some((x, y)) = pointer {
+                self.draw_pointer(x, y);
+            }
+            (self.set_blend)(r, BLEND_NONE);
+            if self.gl.is_none() {
+                (self.render_present)(r);
+            }
+        }
+    }
+
+    fn drop_art(&self, art: Option<ArtBox>) {
+        for texture in art.into_iter().flat_map(|art| art.textures) {
+            if !texture.is_null() {
+                unsafe { (self.destroy_texture)(texture) };
+            }
+        }
+    }
+}
+
+const PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
+const TEXTUREACCESS_STATIC: c_int = 0;
+
 /// What the dialog saw pressed, so it answers only to its own presses and
 /// hands the rest to the game.
 #[derive(Default)]
@@ -188,8 +283,16 @@ struct Held {
 
 /// Draws the question over the last frame and leaves it there, for scripted runs.
 pub(super) fn show_once(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) {
+    let art = menu_art::MenuArt::load(|name| read_menu_art(cpu, name));
     let Some(video) = cpu.host.video.as_mut() else { return };
-    video.draw_dialog(&layout(title, text), &printable(title), &[printable(yes), printable(no)], NO);
+    let selected = if no.is_empty() { YES } else { NO };
+    match art.as_ref().and_then(|art| video.art_box(art, title, text, [yes, no])) {
+        Some(art_box) => {
+            video.draw_art(&art_box, selected, None);
+            video.drop_art(Some(art_box));
+        }
+        None => video.draw_dialog(&layout(title, text, no.is_empty()), &printable(title), &[printable(yes), printable(no)], selected),
+    }
     video.present_gl(Picture::Last, true);
     video.shown_frame = None;
     // The game draws over it at once, so the picture is taken here.
@@ -201,16 +304,29 @@ pub(super) fn show_once(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &
 }
 
 pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -> bool {
+    let art = menu_art::MenuArt::load(|name| read_menu_art(cpu, name));
     let mut video = cpu.host.video.take().unwrap();
-    let layout = layout(title, text);
+    let single = no.is_empty();
+    let mut layout = layout(title, text, single);
+    let art_box = art.as_ref().and_then(|art| video.art_box(art, title, text, [yes, no]));
+    if let Some(art_box) = &art_box {
+        layout.buttons = art_box.buttons;
+    }
     let title = printable(title);
     let labels = [printable(yes), printable(no)];
     unsafe {
-        // The game draws its own pointer and hides the system's.
+        // The game draws its own pointer and hides the system's. The box in
+        // the menus' look draws one like the game's (user, 2026-11-29: "the
+        // mouse cursor of the message is different than the games cursor");
+        // the plain box shows the system's.
         (video.set_relative)(video.window, false);
-        (video.show_cursor)();
+        if art_box.is_none() {
+            (video.show_cursor)();
+        }
     }
     video.relative = false;
+    // Where the drawn pointer is, in game pixels, once the mouse moves.
+    let mut pointer: Option<(f32, f32)> = None;
     let mut selected = NO;
     let mut held = Held::default();
     // Events for the game once the dialog closes, and the axes' last values.
@@ -227,6 +343,7 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     (video.open_gamepad)(event.u32_at(16));
                 },
                 EVENT_MOUSE_MOTION => {
+                    pointer = Some((event.f32_at(28), event.f32_at(32)));
                     if let Some(index) = button_at(&layout, event.f32_at(28), event.f32_at(32)) {
                         selected = index;
                     }
@@ -334,13 +451,21 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                 _ => {}
             }
         }
-        video.draw_dialog(&layout, &title, &labels, selected);
+        if single {
+            // A message: its one button is always the chosen one.
+            selected = YES;
+        }
+        match &art_box {
+            Some(art_box) => video.draw_art(art_box, selected, pointer),
+            None => video.draw_dialog(&layout, &title, &labels, selected),
+        }
         video.present_gl(Picture::Last, true);
         if !video.vsync {
             std::thread::sleep(REFRESH);
         }
     };
     unsafe { (video.hide_cursor)() };
+    video.drop_art(art_box);
     // The game's frame goes back on screen at its next swap or flip.
     video.shown_frame = None;
     cpu.host.video = Some(video);
@@ -369,7 +494,7 @@ mod tests {
     #[test]
     fn buttons_fit_inside_the_panel_and_the_screen() {
         let text = "Do you really want to give up? All your units will be lost, and so will the mission.";
-        let layout = layout("Give up the mission?", text);
+        let layout = layout("Give up the mission?", text, false);
         let [x, y, w, h] = layout.panel;
         assert!(x >= 0.0 && y >= 0.0 && x + w <= WIDTH as f32 && y + h <= HEIGHT as f32);
         for button in &layout.buttons {
@@ -379,6 +504,16 @@ mod tests {
         assert_eq!(button_at(&layout, layout.buttons[NO][0] + 1.0, layout.buttons[NO][1] + 1.0), Some(NO));
         assert_eq!(button_at(&layout, x + 1.0, y + 1.0), None);
         assert!(layout.lines.iter().all(|(_, _, line)| line.as_bytes().len() as f32 * GLYPH <= w - 2.0 * PADDING));
+    }
+
+    #[test]
+    fn a_message_has_one_button_in_the_middle() {
+        let layout = layout("Controller", "The controls are the disc's again.", true);
+        let [x, _, w, _] = layout.panel;
+        let ok = layout.buttons[YES];
+        assert_eq!(ok[0] + ok[2] / 2.0, x + w / 2.0);
+        assert_eq!(button_at(&layout, ok[0] + 1.0, ok[1] + 1.0), Some(YES));
+        assert_eq!(layout.buttons[NO][2], 0.0);
     }
 
     #[test]

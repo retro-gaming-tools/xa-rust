@@ -11,7 +11,7 @@ The launcher opens before the game. Your choices are saved in `extreme-assault-r
 - **Display**: *Window* or *Fullscreen*.
 - **Renderer**: *Glide* (`XA_3DFX.EXE`, drawn by the port) or *Software* (`XA.EXE`, the game's own renderer). Renderers the chosen copy doesn't have are skipped, such as Glide on the German disc.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
-- **Hotkeys...**: change the port's own keys (fullscreen, frame counter): choose a row, press the new key; Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F11 and F10.
+- **Hotkeys...**: change the port's own keys (fullscreen, frame counter): choose a row, press the new key or controller button (B cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F11 and F10.
 - **Advanced settings...** opens a second page, described below.
 - **Start game** and **Quit**.
 
@@ -20,7 +20,6 @@ The launcher opens before the game. Your choices are saved in `extreme-assault-r
 The defaults suit most machines. *Back* or Escape returns to the first page.
 
 - **3D drawn by**: *GPU (OpenGL)* (the default) or *CPU*, for Glide.
-- **Texture filtering**: anisotropic filtering on the graphics card, *Off* or *2x* to *16x* (the default), for sharper ground at steep angles. Greyed out when the CPU draws.
 - **Only 256-colour modes**, **Only low resolutions** and **Fixed texture memory**: the original's start-up options, described under *Supported versions*. Off by default.
 
 The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to quit).
@@ -82,7 +81,7 @@ The patch is Pocket Soft's .RTPatch; the port reads it as worked out by [rtptool
 
 You don't install the game. In the launcher, pick your disc image, the game's folder or any file in it, or drop it on the window.
 
-A disc image is unpacked once, into a `game` folder beside the program, or into one named for the version (such as `game-german-cd-1-0-1`) when `game` holds something else, so each version keeps its own saves. The launcher remembers the image and offers the renderers that version has. Keep the image where it is: its CD music plays straight from it. A freshly unpacked disc starts with CD music and the controller switched on; a patched install keeps its own settings.
+A disc image is unpacked once, into a `game` folder beside the program, or into one named for the version (such as `game-german-cd-1-0-1`) when `game` holds something else, so each version keeps its own saves. The launcher remembers the image and offers the renderers that version has. Keep the image where it is: its CD music plays straight from it. A freshly unpacked disc starts with CD music and the controller switched on; a patched install keeps its own settings, except that controls still at the disc's defaults get the controller layout below.
 
 ## What works
 
@@ -93,9 +92,32 @@ A disc image is unpacked once, into a `game` folder beside the program, or into 
 - Sound effects, CD music and MIDI music.
 - Mouse, keyboard and controller.
 
+### Controller
+
+The controller is the game's 4-button joystick, already calibrated. In missions:
+
+| Control | Does |
+|---|---|
+| Left stick | Forward and back, strafe left and right |
+| Right stick | Turn left and right |
+| LT / RT | Down / up |
+| LB | Smart bomb |
+| RB | Freeze bomb |
+| D-pad | Look left, right, up and down (cockpit views); let go to look ahead |
+| A, B, X, Y | The joystick's four buttons: fire, select target, rocket, change weapon (as the game's Adjust Controls screen binds them) |
+| Start | Escape: the game's menu, and the question whether to quit |
+| Back | Answers "yes" to that question (Y, or J in the German game) |
+| Back, held for a second | F12: ends a won mission and goes on to the next |
+
+In the menus the D-pad is the arrow keys.
+
+In the menus the left stick moves the pointer (the right stick slowly), A clicks and B right-clicks.
+
+If the game's controls are reset in Adjust Controls, they're the disc's again (forward and back on the keyboard, height on the left stick) until the next start, which brings back the layout above. Controls you set yourself there stay as they are.
+
 ## Known limits
 
-- Only four of a controller's buttons reach the game in missions.
+- Radar zoom, the look-back view and the outside views stay on the keyboard.
 - A patched install can't use a disc image as its CD.
 - No network play or force feedback.
 - The picture is 4:3.

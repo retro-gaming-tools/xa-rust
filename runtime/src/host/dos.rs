@@ -786,7 +786,10 @@ fn dos_call(cpu: &mut Cpu, ah: u32) -> bool {
         0x3e => {
             let outcome = match cpu.host.dos.handles.remove(&(cpu.ebx as u16)) {
                 Some(host) => {
-                    cpu.host.files.remove(&host);
+                    let closed = cpu.host.files.remove(&host);
+                    if let Some(closed) = closed {
+                        crate::loader::config_closed(cpu, &closed.path);
+                    }
                     Ok(cpu.eax)
                 }
                 None if (cpu.ebx as u16) < FIRST_HANDLE => Ok(cpu.eax),
@@ -813,7 +816,10 @@ fn dos_call(cpu: &mut Cpu, ah: u32) -> bool {
             let data = cpu.bytes(at(cpu, DS, cpu.edx), cpu.ecx).to_vec();
             let outcome = match host_handle(cpu) {
                 Some(host) => match cpu.host.files.get_mut(&host) {
-                    Some(open) => open.file.write_all(&data).map(|_| data.len() as u32).map_err(|_| BAD_HANDLE),
+                    Some(open) => {
+                        crate::loader::config_written(&open.path);
+                        open.file.write_all(&data).map(|_| data.len() as u32).map_err(|_| BAD_HANDLE)
+                    }
                     None => Err(BAD_HANDLE),
                 },
                 // Standard output and error go to the log.

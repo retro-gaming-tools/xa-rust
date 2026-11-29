@@ -11,7 +11,6 @@
 //! real stick would, so the program's own calibration works.
 
 use crate::cpu::Cpu;
-use crate::host::video;
 use std::time::Instant;
 
 const WM_KEYDOWN: u32 = 0x100;
@@ -40,7 +39,29 @@ pub const BUTTON_SOUTH: u8 = 0;
 pub const BUTTON_EAST: u8 = 1;
 pub const BUTTON_START: u8 = 6;
 const BUTTON_BACK: u8 = 4;
+const BUTTON_LEFT_SHOULDER: u8 = 9;
 const BUTTON_RIGHT_SHOULDER: u8 = 10;
+/// Set 1 scan codes of Y and J (J is in the same place on a German keyboard).
+const SCAN_Y: usize = 0x15;
+const SCAN_J: usize = 0x24;
+/// Scan codes of the digit keys the game looks around with (`VIEWLEFT=4`,
+/// `VIEWRIGHT=6`, `VIEWUP=7`, `VIEWDOWN=1`, `VIEWFRONT=8` in `INIT.CFG`).
+const SCAN_VIEW_DOWN: usize = 0x02;
+const SCAN_VIEW_LEFT: usize = 0x05;
+const SCAN_VIEW_RIGHT: usize = 0x07;
+const SCAN_VIEW_UP: usize = 0x08;
+const SCAN_VIEW_FRONT: usize = 0x09;
+/// The bombs no joystick button reaches (`SMARTBOMB=SPACE`, `FREEZEBOMB=t`),
+/// and F12, which ends a won mission ("PRESS F12 FOR NEXT MISSION").
+const SCAN_SPACE: usize = 0x39;
+const SCAN_T: usize = 0x14;
+const SCAN_F12: usize = 0x58;
+/// How long Back is held before it's F12, so a tap still answers "yes".
+const BACK_HOLD_F12: f32 = 1.0;
+/// How long a tapped key stays down, a few of the game's frames.
+const TAP_MS: u64 = 60;
+/// Whether the game asks in German ("J/N"), from its `LANGUAGE=` setting.
+pub static GERMAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const BUTTON_DPAD_UP: u8 = 11;
 const BUTTON_DPAD_DOWN: u8 = 12;
 const BUTTON_DPAD_LEFT: u8 = 13;
@@ -77,11 +98,22 @@ pub struct Pad {
     port_reads: u32,
     /// How far each trigger is pulled, from 0 to 1.
     pulled: [f32; 2],
+    /// When Back went down, while it's held, and whether that hold already
+    /// sent F12.
+    back_since: Option<Instant>,
+    back_sent_f12: bool,
+    /// A tapped key and when to let it go (`tap`).
+    tapped: Option<(usize, Instant)>,
+    /// The view key the D-pad holds in a mission, if any.
+    view: Option<usize>,
+    /// When the program last started timing the game port. Extreme Assault
+    /// polls it every frame in a mission, and not in its menus.
+    port_polled: Option<Instant>,
 }
 
 impl Default for Pad {
     fn default() -> Pad {
-        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0, port_buttons: 0, port_reads: 0, pulled: [0.0; 2] }
+        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0, port_buttons: 0, port_reads: 0, pulled: [0.0; 2], back_since: None, back_sent_f12: false, tapped: None, view: None, port_polled: None }
     }
 }
 
@@ -93,6 +125,7 @@ pub fn port_calibration() -> String {
 /// A write to the game port starts timing the axes again.
 pub fn game_port_write(cpu: &mut Cpu) {
     cpu.host.pad.port_reads = 0;
+    cpu.host.pad.port_polled = Some(Instant::now());
 }
 
 /// A read of the game port: bits 0 to 3 stay set while each axis is still
@@ -103,11 +136,16 @@ pub fn game_port_read(cpu: &mut Cpu) -> u32 {
     let reads = pad.port_reads as f32;
     pad.port_reads = pad.port_reads.saturating_add(1);
     let mut value = !(pad.port_buttons << 4) & 0xf0;
-    // The second stick's y is the throttle, from the triggers: the right
-    // one pushes it forward, the left one back, and the right stick's y
-    // adds to it.
-    let throttle = pad.sticks[1][1] + pad.pulled[0] - pad.pulled[1];
-    let axes = [pad.sticks[0][0], pad.sticks[0][1], pad.sticks[1][0], throttle];
+    // The game's bindings (`loader::restore_controller`): the first stick's
+    // x turns and its y flies forward and back, the second's x slides
+    // (strafes) and its y is the height. The right stick's x turns, the
+    // left stick's y flies, its x strafes (the game slides right on a low
+    // count, so it's turned round), and the right trigger climbs, the left
+    // one sinks. User, 2026-11-29: "left stick left and right is strafing.
+    // right stick left and right is used for turning left and right".
+    let slide = -pad.sticks[0][0];
+    let throttle = pad.pulled[0] - pad.pulled[1];
+    let axes = [pad.sticks[1][0], pad.sticks[0][1], slide, throttle];
     for (bit, position) in axes.into_iter().enumerate() {
         let count = PORT_CENTRE + position.clamp(-1.0, 1.0) * PORT_SPAN;
         if reads < count {
@@ -136,6 +174,74 @@ pub fn set_axis(cpu: &mut Cpu, axis: u8, value: f32) {
     }
 }
 
+/// Whether the program polls the joystick port, which Extreme Assault does
+/// every frame in a mission and not in its menus.
+fn flying(cpu: &Cpu) -> bool {
+    cpu.host.pad.port_polled.is_some_and(|polled| polled.elapsed().as_secs_f32() < 0.5)
+}
+
+/// In a mission the D-pad picks the cockpit view: held left, right, up or
+/// down it holds that view's key (the game's own keys 4, 6, 7 and 1), and
+/// let go it taps 8, the view ahead (user, 2026-11-29: "move viewing around
+/// to d-pad"). Returns false when it isn't a view, so menus keep the arrows.
+fn dpad_view(cpu: &mut Cpu, button: u8, down: bool) -> bool {
+    let key = match button {
+        BUTTON_DPAD_UP => SCAN_VIEW_UP,
+        BUTTON_DPAD_DOWN => SCAN_VIEW_DOWN,
+        BUTTON_DPAD_LEFT => SCAN_VIEW_LEFT,
+        BUTTON_DPAD_RIGHT => SCAN_VIEW_RIGHT,
+        _ => return false,
+    };
+    let current = cpu.host.pad.view;
+    if down {
+        if !flying(cpu) {
+            return false;
+        }
+        if let Some(held) = current {
+            super::pc::key(cpu, held, false);
+        }
+        super::pc::key(cpu, key, true);
+        cpu.host.pad.view = Some(key);
+        return true;
+    }
+    if current != Some(key) {
+        // Not the view held: an arrow from the menus, or an older press.
+        return current.is_some() || flying(cpu);
+    }
+    super::pc::key(cpu, key, false);
+    cpu.host.pad.view = None;
+    if flying(cpu) {
+        // Held a moment, so the game's once-a-frame look sees it (`advance`).
+        tap(cpu, SCAN_VIEW_FRONT);
+    }
+    true
+}
+
+/// Presses a key and lets it go a few frames later (`advance`): the game
+/// looks at its key table once a frame, and a press and release one
+/// interrupt apart (about a millisecond) fall between two looks.
+fn tap(cpu: &mut Cpu, key: usize) {
+    if let Some((held, _)) = cpu.host.pad.tapped.take() {
+        super::pc::key(cpu, held, false);
+    }
+    super::pc::key(cpu, key, true);
+    cpu.host.pad.tapped = Some((key, Instant::now() + std::time::Duration::from_millis(TAP_MS)));
+}
+
+/// Back held for a second is F12, which ends a won mission, alone and held
+/// until Back is let go, as from the keyboard (user, 2026-11-29: holding
+/// Back didn't end the mission while it also held Y, and only while the
+/// game polled the joystick).
+fn hold_back(cpu: &mut Cpu) {
+    let pad = &mut cpu.host.pad;
+    let held_long = pad.back_since.is_some_and(|since| since.elapsed().as_secs_f32() >= BACK_HOLD_F12);
+    if held_long && !pad.back_sent_f12 {
+        pad.back_sent_f12 = true;
+        println!("controller: Back held, F12");
+        super::pc::key(cpu, SCAN_F12, true);
+    }
+}
+
 /// A trigger is a button with two thresholds, so a finger resting near one
 /// doesn't click over and over.
 fn set_trigger(cpu: &mut Cpu, index: usize, button: u8, value: f32) {
@@ -149,6 +255,15 @@ fn set_trigger(cpu: &mut Cpu, index: usize, button: u8, value: f32) {
 
 /// Moves the pointer for the time since the last call.
 pub fn advance(cpu: &mut Cpu) {
+    if cpu.host.timers.dos {
+        hold_back(cpu);
+        if let Some((key, until)) = cpu.host.pad.tapped {
+            if Instant::now() >= until {
+                cpu.host.pad.tapped = None;
+                super::pc::key(cpu, key, false);
+            }
+        }
+    }
     let pad = &mut cpu.host.pad;
     let now = Instant::now();
     let elapsed = (now - pad.last).as_secs_f32().min(LONGEST_STEP);
@@ -165,19 +280,54 @@ pub fn advance(cpu: &mut Cpu) {
     }
     let held = pad.held;
     let (x, y) = cpu.host.pointer;
-    let x = (x as i32 + whole[0]).clamp(0, SCREEN_RIGHT) as u32;
-    let y = (y as i32 + whole[1]).clamp(0, SCREEN_BOTTOM) as u32;
+    let (wanted_x, wanted_y) = (x as i32 + whole[0], y as i32 + whole[1]);
+    let x = wanted_x.clamp(0, SCREEN_RIGHT) as u32;
+    let y = wanted_y.clamp(0, SCREEN_BOTTOM) as u32;
+    if cpu.host.timers.dos {
+        // A DOS program keeps its own pointer, which may have started
+        // elsewhere: it gets all the movement, as from a real mouse, and
+        // stops at its own edges (as `video::handle_event` does for the mouse).
+        super::dos::push_past_edge(cpu, wanted_x - x as i32, wanted_y - y as i32);
+    }
     cpu.host.pointer = (x, y);
     cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
 }
 
 /// Handles a controller button going down or up.
 pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
-    if button == BUTTON_RIGHT_SHOULDER {
-        if down {
-            video::toggle_stats(cpu);
+    let dos = cpu.host.timers.dos;
+    if dos {
+        match button {
+            // The bombs no joystick button reaches: LB the smart bomb, RB the
+            // freeze bomb (user, 2026-11-29: "add weapons to rb and lb").
+            BUTTON_LEFT_SHOULDER => {
+                super::pc::key(cpu, SCAN_SPACE, down);
+                return;
+            }
+            BUTTON_RIGHT_SHOULDER => {
+                super::pc::key(cpu, SCAN_T, down);
+                return;
+            }
+            // Back answers "yes" to the game's questions, such as whether to
+            // quit (Start is Escape, which asks it, and B or Start again says
+            // no): Y in the English game, J in the German one. Neither key
+            // is bound in flight. It's tapped when Back is let go within a
+            // second; held longer, Back is F12 instead (`hold_back`).
+            BUTTON_BACK => {
+                if !down && cpu.host.pad.back_sent_f12 {
+                    super::pc::key(cpu, SCAN_F12, false);
+                } else if !down && cpu.host.pad.back_since.is_some() {
+                    let yes = if GERMAN.load(std::sync::atomic::Ordering::Relaxed) { SCAN_J } else { SCAN_Y };
+                    tap(cpu, yes);
+                }
+                let pad = &mut cpu.host.pad;
+                pad.back_since = if down { Some(Instant::now()) } else { None };
+                pad.back_sent_f12 = false;
+                return;
+            }
+            _ if dpad_view(cpu, button, down) => return,
+            _ => {}
         }
-        return;
     }
     // Back (Select, View) opens the game's menu, where Windows had a menu bar.
     if button == BUTTON_BACK {
@@ -186,7 +336,6 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
         }
         return;
     }
-    let dos = cpu.host.timers.dos;
     if dos {
         // The game port's buttons; A and B click as well, below.
         let bit = match button {

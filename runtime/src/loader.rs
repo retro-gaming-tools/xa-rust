@@ -446,6 +446,84 @@ pub(crate) fn choose_cd_music(image: &std::path::Path, target: &std::path::Path)
     }
 }
 
+/// The game's reset of its controls, and a folder unpacked before the
+/// controller came, leave the disc's bindings (forward and back on a/z,
+/// height on the left stick). Those get the controller's again at each
+/// start; bindings the player chose in Controls Setup stay.
+fn restore_controller(folder: &str) {
+    let Some(config) = find_file(folder, "INIT.CFG") else { return };
+    let Ok(data) = std::fs::read(&config) else { return };
+    let text = String::from_utf8_lossy(&data);
+    let german = text.lines().any(|line| line.trim().eq_ignore_ascii_case("LANGUAGE=GERMAN"));
+    host::gamepad::GERMAN.store(german, std::sync::atomic::Ordering::Relaxed);
+    if is_disc_binding(&text) {
+        use_controller(&config);
+    }
+}
+
+/// Whether the game wrote to `INIT.CFG` since it last closed it.
+static CONFIG_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_config(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("INIT.CFG"))
+}
+
+/// The game wrote to a file; only `INIT.CFG` counts (`config_closed`).
+pub(crate) fn config_written(path: &std::path::Path) {
+    if is_config(path) {
+        CONFIG_WRITTEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether the player was told this session that the controls were reset.
+static TOLD_OF_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game closed a file. When it's `INIT.CFG` with the disc's bindings
+/// again, the player reset the controls in Adjust Controls, which the game
+/// applies at once and writes when the player leaves that screen (user's
+/// test, 2026-11-29); the controller's come back only at the next start
+/// (`restore_controller`), so the player is told (user, 2026-11-29: "just
+/// the fallback with the message"). Once a session.
+pub(crate) fn config_closed(cpu: &mut crate::cpu::Cpu, path: &std::path::Path) {
+    if !is_config(path) || !CONFIG_WRITTEN.swap(false, std::sync::atomic::Ordering::Relaxed) || TOLD_OF_RESET.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Ok(data) = std::fs::read(path) else { return };
+    if !is_disc_binding(&String::from_utf8_lossy(&data)) {
+        return;
+    }
+    TOLD_OF_RESET.store(true, std::sync::atomic::Ordering::Relaxed);
+    println!("the controls were reset: the controller's layout comes back at the next start");
+    tell_of_reset(cpu);
+}
+
+/// The message itself; the script's `message:reset` shows it too.
+pub(crate) fn tell_of_reset(cpu: &mut crate::cpu::Cpu) {
+    let (title, text) = reset_message(host::gamepad::GERMAN.load(std::sync::atomic::Ordering::Relaxed));
+    host::ask(cpu, title, text, "OK", "");
+}
+
+fn reset_message(german: bool) -> (&'static str, &'static str) {
+    if german {
+        ("Controller", "Die Steuerung ist zurückgesetzt. Die Standardbelegung des Controllers gilt wieder nach einem Neustart des Spiels.")
+    } else {
+        ("Controller", "The controls are reset. The default controller layout will work again after restarting the game.")
+    }
+}
+
+fn is_disc_binding(text: &str) -> bool {
+    let has = |wanted: &str| text.lines().any(|line| line.trim().eq_ignore_ascii_case(wanted));
+    has("FORBACK=KEY@<NO_KEY>@a@z") && has("HEIGHT=JOY@<NO_KEY>@Y_AXES_1_N")
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_discs_bindings_are_replaced() {
+    assert!(is_disc_binding("STEERING=NORMAL\r\nFORBACK=KEY@<NO_KEY>@a@z\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\n"));
+    assert!(!is_disc_binding("FORBACK=JOY@<NO_KEY>@Y_AXES_1_N\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_2_N\r\n"));
+    assert!(!is_disc_binding("FORBACK=KEY@<NO_KEY>@w@s\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\n"));
+}
+
 /// The controller as the game's joystick from the start (see
 /// `gamepad::game_port_read`): a 4-button joystick, calibrated to the
 /// runtime's counts, so no calibration is needed. The disc's own controls
@@ -662,6 +740,8 @@ pub struct Settings {
     pub fullscreen: bool,
     /// Whether Glide is drawn by the processor instead of the graphics card.
     pub processor: bool,
+    /// Anisotropic filtering on the graphics card: 1 (off), 2, 4, 8 or 16.
+    pub anisotropy: u32,
     /// Whether settings, `recomp.log` and unpacked discs go to the XDG folders (Linux).
     pub xdg: bool,
     /// Whether later starts go straight into the game, past the launcher.
@@ -706,6 +786,12 @@ fn command_with_choices(game: &Game, settings: &Settings) -> String {
 }
 
 pub const DEFAULT_SCALE: u32 = 3;
+pub const DEFAULT_ANISOTROPY: u32 = 16;
+
+/// The nearest offered anisotropy at or below `wanted`: 1 (off), 2, 4, 8 or 16.
+pub fn anisotropy_step(wanted: u32) -> u32 {
+    [16, 8, 4, 2].into_iter().find(|&step| wanted >= step).unwrap_or(1)
+}
 
 /// Reads `[folder] [--scale=N] [--fullscreen] [--drawing=processor|card] [--renderer=NAME] [--language=NAME] [--mod-off=NAME]
 /// [--mod-on=NAME] [--add-patch=FILE] [--play] [game switches]`.
@@ -718,6 +804,7 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
         fullscreen: has("--fullscreen"),
         processor: has("--drawing=processor"),
+        anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
         xdg: host::launcher::xdg_on(),
         skip_launcher: false,
         switches: game.switches.iter().map(|(name, _, _)| has(name)).collect(),
@@ -772,6 +859,9 @@ pub fn run(game: &'static Game) {
     if settings.fullscreen {
         std::env::set_var("RECOMP_FULLSCREEN", "1");
     }
+    if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
+        std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());
+    }
     // The player's own RECOMP_GLIDE wins, as it does for tests.
     if settings.processor && std::env::var_os("RECOMP_GLIDE").is_none() {
         std::env::set_var("RECOMP_GLIDE", "cpu");
@@ -801,6 +891,7 @@ pub fn run(game: &'static Game) {
     choose_renderer(game, settings.renderer);
     let command: &'static str = Box::leak(command_with_choices(game, &settings).into_boxed_str());
     log_settings(game, &settings, &folder, command);
+    restore_controller(&folder);
     let Settings { switches, mods, .. } = settings;
     if let Err(text) = check_files(game, &folder) {
         host::video::show_error(game.title, &text);

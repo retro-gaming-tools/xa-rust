@@ -1252,7 +1252,13 @@ fn hotkey_page(sdl: &Sdl, game: &Game) {
                         note(&format!("hotkey {} set to {}", hotkeys::HOTKEYS[selected].name, hotkeys::display_name(key)));
                     }
                     waiting = false;
-                } else if kind == EVENT_GAMEPAD_BUTTON_DOWN && event.0[20] == BUTTON_EAST {
+                } else if kind == EVENT_GAMEPAD_BUTTON_DOWN {
+                    // B cancels, as it leaves every page; any other button becomes the hotkey.
+                    let button = event.0[20];
+                    if button != BUTTON_EAST {
+                        hotkeys::set(selected, hotkeys::pad(button));
+                        eprintln!("launcher: hotkey {} set to {}", hotkeys::HOTKEYS[selected].name, hotkeys::display_name(hotkeys::pad(button)));
+                    }
                     waiting = false;
                 } else if kind == EVENT_QUIT {
                     return;
@@ -1325,7 +1331,7 @@ fn hotkey_page(sdl: &Sdl, game: &Game) {
         sdl.write(left + title.len() as f32 * CHARACTER, 12.0, &rest, DIM);
         let left = MARGIN + 4.0;
         sdl.write(left, FOLDER_TOP + 4.0, "Hotkeys", TEXT);
-        sdl.write(left, FOLDER_TOP + 17.0, "The keys this port adds.", DIM);
+        sdl.write(left, FOLDER_TOP + 17.0, "The keys this port adds, on keyboard or controller.", DIM);
         sdl.write(left, FOLDER_TOP + 30.0, "Move one that clashes with the game.", DIM);
         let keys = hotkeys::all();
         for index in 0..count {
@@ -1339,14 +1345,14 @@ fn hotkey_page(sdl: &Sdl, game: &Game) {
             let line = top + (height - CHARACTER) / 2.0;
             if index < reset {
                 sdl.write(left, line, hotkeys::HOTKEYS[index].label, TEXT);
-                let value = if waiting && index == selected { "Press a key".to_string() } else { hotkeys::display_name(keys[index]) };
+                let value = if waiting && index == selected { "Press a key or button".to_string() } else { hotkeys::display_name(keys[index]) };
                 sdl.write_right(line, &value, VALUE);
             } else {
                 let label = if index == reset { "Reset to defaults" } else { "Back" };
                 sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, TEXT);
             }
         }
-        let hint = if waiting { "Press the new key, Esc to cancel" } else { "Enter: change  Del/X: none  Esc: back" };
+        let hint = if waiting { "Press a key or pad button, Esc/B to cancel" } else { "Enter: change  Del/X: none  Esc: back" };
         sdl.write((WIDTH - hint.len() as f32 * CHARACTER) / 2.0, HEIGHT - 20.0, hint, DIM);
         unsafe { (sdl.present)(sdl.renderer) };
         unsafe { (sdl.delay)(FRAME_MILLISECONDS) };

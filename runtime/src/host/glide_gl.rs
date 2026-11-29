@@ -474,6 +474,7 @@ impl Gpu {
                 let (near, far) = if pipeline.filter { (gl::LINEAR, gl::LINEAR_MIPMAP_LINEAR) } else { (gl::NEAREST, gl::NEAREST_MIPMAP_NEAREST) };
                 (gl.tex_parameter)(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, near);
                 (gl.tex_parameter)(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, far);
+                gl.set_anisotropy(pipeline.filter);
                 let wrap = |clamp: bool| if clamp { gl::CLAMP_TO_EDGE } else { gl::REPEAT };
                 (gl.tex_parameter)(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, wrap(pipeline.clamp[0]));
                 (gl.tex_parameter)(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, wrap(pipeline.clamp[1]));

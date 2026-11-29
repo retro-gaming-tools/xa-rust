@@ -103,6 +103,7 @@ impl Player {
             scale: 3,
             fullscreen: false,
             processor: false,
+            anisotropy: crate::loader::DEFAULT_ANISOTROPY,
             xdg: false,
             skip_launcher: false,
             switches: Vec::new(),

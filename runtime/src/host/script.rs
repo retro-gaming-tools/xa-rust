@@ -574,6 +574,8 @@ pub fn advance(cpu: &mut Cpu) {
                 }
             }
             "answer" => cpu.host.script.answer = value != "no",
+            // Shows one of the port's messages, to look at (`question.png`).
+            "message" if value == "reset" => crate::loader::tell_of_reset(cpu),
             "quit" => {
                 println!("the script ended the run");
                 std::process::exit(0);

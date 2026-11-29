@@ -52,6 +52,28 @@ pub fn key(index: usize) -> u32 {
 /// A hotkey with no key: the player turned it off, and no key triggers it.
 pub const NONE: u32 = 0;
 
+/// A controller button as a hotkey's key: this bit plus SDL's gamepad button number. SDL
+/// keycodes never set it (their own flag is 0x4000_0000), so keys and buttons share one list.
+const PAD: u32 = 0x8000_0000;
+
+/// A controller button (SDL's gamepad button number) as a hotkey's key.
+pub const fn pad(button: u8) -> u32 {
+    PAD | button as u32
+}
+
+/// Names of SDL's gamepad buttons, saved and shown (Xbox names).
+const PAD_NAMES: &[&str] = &[
+    "A", "B", "X", "Y", "Back", "Guide", "Start", "LS", "RS", "LB", "RB", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Misc",
+    "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4", "Touchpad",
+];
+
+fn pad_name(key: u32) -> Option<&'static str> {
+    if key & PAD == 0 {
+        return None;
+    }
+    PAD_NAMES.get((key & !PAD) as usize).copied()
+}
+
 /// The hotkey a key stands for, if any.
 pub fn action(key: u32) -> Option<usize> {
     if key == NONE {
@@ -95,8 +117,12 @@ pub fn setting_lines() -> String {
     HOTKEYS.iter().zip(all()).map(|(hotkey, key)| format!("hotkey.{}={}\n", hotkey.name, saved_name(key))).collect()
 }
 
-/// A key's name as saved: `none`, `F10`, a letter or digit, or the SDL keycode in hex.
+/// A key's name as saved: `none`, `pad:LB` for a controller button, `F10`, a letter or digit,
+/// or the SDL keycode in hex.
 fn saved_name(key: u32) -> String {
+    if let Some(name) = pad_name(key) {
+        return format!("pad:{name}");
+    }
     match key {
         NONE => "none".to_string(),
         _ if (KEY_F1..KEY_F1 + 12).contains(&key) => format!("F{}", key - KEY_F1 + 1),
@@ -108,6 +134,9 @@ fn saved_name(key: u32) -> String {
 fn from_name(text: &str) -> Option<u32> {
     if text.eq_ignore_ascii_case("none") || text.is_empty() {
         return Some(NONE);
+    }
+    if let Some(name) = text.strip_prefix("pad:") {
+        return PAD_NAMES.iter().position(|known| known.eq_ignore_ascii_case(name)).map(|button| pad(button as u8));
     }
     if let Some(number) = text.strip_prefix(['F', 'f']).and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=12).contains(n)) {
         return Some(f(number));
@@ -126,6 +155,9 @@ fn from_name(text: &str) -> Option<u32> {
 pub fn display_name(key: u32) -> String {
     if key == NONE {
         return "None".to_string();
+    }
+    if let Some(name) = pad_name(key) {
+        return format!("Pad {name}");
     }
     let saved = saved_name(key);
     if !saved.starts_with("0x") {
@@ -161,6 +193,26 @@ mod tests {
         assert_eq!(from_name("none"), Some(NONE));
         assert_eq!(from_name(""), Some(NONE));
         assert_eq!(saved_name(NONE), "none");
+        for button in [0, 4, 9, 14, 20] {
+            assert_eq!(from_name(&saved_name(pad(button))), Some(pad(button)));
+        }
+        assert_eq!(saved_name(pad(9)), "pad:LB");
+        assert_eq!(from_name("pad:d-pad UP"), Some(pad(11)));
+        assert_eq!(from_name("pad:Z"), None);
+        assert_eq!(display_name(pad(4)), "Pad Back");
+    }
+
+    #[test]
+    fn a_controller_button_is_a_hotkey() {
+        reset();
+        set(FULLSCREEN, pad(4));
+        assert_eq!(action(pad(4)), Some(FULLSCREEN));
+        assert_eq!(action(f(11)), None);
+        assert!(setting_lines().contains("hotkey.fullscreen=pad:Back\n"));
+        reset();
+        assert!(read_setting("hotkey.stats", "pad:RS"));
+        assert_eq!(action(pad(8)), Some(STATS));
+        reset();
     }
 
     #[test]
