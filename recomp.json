@@ -2,7 +2,7 @@
   "name": "extreme-assault",
   "title": "Extreme Assault",
   "needs": "Extreme Assault by Blue Byte: the English CD (version E 1.1.0), the German CD (R 1.0.1), or a copy patched to version 1.23",
-  "recompVersion": "0.61-beta",
+  "recompVersion": "0.62-beta",
   "recompRepo": "retro-gaming-tools/xa-rust",
   "recompCommand": "XA_3DFX.EXE",
   "recompSwitches": {
@@ -41,6 +41,9 @@
     "62:21:02",
     "62:40:47",
     "65:55:64"
+  ],
+  "recompNormalExits": [
+    39
   ],
   "recompFiles": {
     "XA_3DFX.EXE": "c24019dfd7641911cc090f58d0cd663772394d44cd770be4e5bed8969cc7e67b",

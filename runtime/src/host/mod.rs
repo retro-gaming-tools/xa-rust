@@ -100,6 +100,15 @@ pub fn mod_enabled(cpu: &Cpu, file: &str) -> bool {
     !cpu.host.mods_off.contains(&file)
 }
 
+/// Shows a short line over the game for three seconds, in the frame
+/// counter's style, such as what a hotkey chose. Scripted runs log it.
+pub fn show_note(cpu: &mut Cpu, text: &str) {
+    println!("note: {text}");
+    if let Some(video) = cpu.host.video.as_mut() {
+        video.show_note(text);
+    }
+}
+
 /// Asks the player a yes or no question in a box, for mods. See `video::ask`.
 pub fn ask(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -> bool {
     video::ask(cpu, title, text, yes, no)

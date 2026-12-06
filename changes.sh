@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Shows what changed between two versions: the CHANGELOG.md entries, the
 # commits, a summary of the files, and the diff of everything written by hand
-# (runtime, mods, recompiler, build). The translated code in src/code/ is only
-# summarised, because a regeneration rewrites much of it; --code adds its diff.
+# (runtime, mods, recompiler, build). The translated code (src/code/, or
+# programs/ for a game with several programs) is only summarised, because a
+# regeneration rewrites much of it; --code adds its diff.
 #
 # Usage: ./changes.sh FROM [TO] [--code]
 #   FROM, TO: versions such as 0.5-beta (the tag v0.5-beta), or any git
@@ -50,15 +51,19 @@ git log --reverse --format='- %h %s' "$from..$to"
 echo
 echo "## Files"
 echo
-git diff --stat=100 "$from" "$to" -- . ':!src/code'
+git diff --stat=100 "$from" "$to" -- . ':!src/code' ':!programs'
 echo
-echo "Translated code (src/code/):"
-git diff --shortstat "$from" "$to" -- src/code
+echo "Translated code (src/code/ and programs/):"
+git diff --shortstat "$from" "$to" -- src/code programs
+# One line for each program of a game that has several: programs/<name>/.
+git diff --numstat "$from" "$to" -- programs | awk -F'\t' '
+    { split($3, part, "/"); added[part[2]] += $1; removed[part[2]] += $2; files[part[2]]++ }
+    END { for (name in files) printf "  programs/%s/: %d files, %d lines added, %d removed\n", name, files[name], added[name], removed[name] }' | sort
 echo
 echo "## Diff"
 echo
 if [[ $code -eq 1 ]]; then
     git diff "$from" "$to"
 else
-    git diff "$from" "$to" -- . ':!src/code'
+    git diff "$from" "$to" -- . ':!src/code' ':!programs'
 fi

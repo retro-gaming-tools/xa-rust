@@ -3,20 +3,49 @@
 //! from the player's image. Audio sectors are 2352 bytes of 16-bit stereo at
 //! 44.1 kHz, so nothing needs decoding.
 //!
-//! Only `BINARY` files are read. A sheet that names others, such as Ogg files
-//! for each track, gives no layout here, because their lengths aren't known.
+//! `BINARY` files are read as they are. A track kept in an Ogg file of its own
+//! (as in a repacked game, `FILE "track02.ogg" MP3`) is read too: its length
+//! comes from the file (`ogg_sectors`), and it's decoded when it plays. Any
+//! other kind of file gives no layout.
 
 use std::path::{Path, PathBuf};
 
 pub const AUDIO_SECTOR: u64 = 2352;
 const PER_SECOND: u32 = 75;
 
-/// Where one audio track's sound is: a file, its first byte and its length.
+/// Where one audio track's sound is: a file, its first byte and its length, or
+/// else the whole of an Ogg file, which is decoded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
     pub file: PathBuf,
     pub offset: u64,
     pub bytes: u64,
+    pub ogg: bool,
+}
+
+fn is_ogg(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
+}
+
+/// An Ogg Vorbis file's length in audio sectors (rounded up), from its first
+/// page's sample rate and its last page's position. `None` for a file that
+/// isn't Ogg Vorbis.
+pub fn ogg_sectors(path: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut start = vec![0u8; length.min(512) as usize];
+    file.read_exact(&mut start).ok()?;
+    let identification = start.windows(7).position(|part| part == b"\x01vorbis")?;
+    let rate = u32::from_le_bytes(start.get(identification + 12..identification + 16)?.try_into().ok()?) as u64;
+    // A page is at most 65307 bytes, so the last one starts in the last 64 KiB or so.
+    let tail = length.min(70_000);
+    file.seek(SeekFrom::Start(length - tail)).ok()?;
+    let mut end = vec![0u8; tail as usize];
+    file.read_exact(&mut end).ok()?;
+    let last = end.windows(4).rposition(|part| part == b"OggS")?;
+    let frames = i64::from_le_bytes(end.get(last + 6..last + 14)?.try_into().ok()?);
+    (rate > 0 && frames > 0).then(|| (frames as u64 * PER_SECOND as u64).div_ceil(rate))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -64,10 +93,12 @@ pub fn parse(text: &str, folder: &Path, size: &dyn Fn(&Path) -> Option<u64>) -> 
         match word.to_ascii_uppercase().as_str() {
             "FILE" => {
                 let name = line.split('"').nth(1).map(str::to_string).or_else(|| line.split_whitespace().nth(1).map(str::to_string))?;
-                if !line.split_whitespace().last()?.eq_ignore_ascii_case("BINARY") {
+                let path = Path::new(&name);
+                // The type word after the name isn't trusted for Ogg files: sheets
+                // call them `MP3`, `WAVE` or `OGG`.
+                if !is_ogg(path) && !line.split_whitespace().last()?.eq_ignore_ascii_case("BINARY") {
                     return None;
                 }
-                let path = Path::new(&name);
                 files.push(if path.is_absolute() { path.to_path_buf() } else { folder.join(path) });
             }
             "TRACK" => {
@@ -116,10 +147,16 @@ pub fn parse(text: &str, folder: &Path, size: &dyn Fn(&Path) -> Option<u64>) -> 
         let next = tracks.get(number + 1).filter(|next| next.file == track.file);
         let end = next.map_or(file_sectors[track.file], |next| next.index0.or(next.index1).unwrap_or(index1));
         let audio = track.mode.eq_ignore_ascii_case("AUDIO");
+        let ogg = is_ogg(&files[track.file]);
+        // An Ogg file can only be played whole, from its start, and holds one track.
+        if audio && ogg && (index1 != 0 || tracks.iter().filter(|other| other.file == track.file).count() != 1) {
+            return None;
+        }
         sheet.sounds.push(audio.then(|| Sound {
             file: files[track.file].clone(),
             offset: index1 as u64 * AUDIO_SECTOR,
             bytes: end.saturating_sub(index1) as u64 * AUDIO_SECTOR,
+            ogg,
         }));
     }
     while file < file_sectors.len() {
@@ -135,7 +172,9 @@ pub fn parse(text: &str, folder: &Path, size: &dyn Fn(&Path) -> Option<u64>) -> 
 pub fn load(path: &Path) -> Option<Sheet> {
     let text = std::fs::read(path).ok()?;
     let folder = path.parent().unwrap_or(Path::new("."));
-    parse(&String::from_utf8_lossy(&text), folder, &|file| std::fs::metadata(file).ok().map(|m| m.len()))
+    // An Ogg file's size counts as the audio sectors it plays, as a `.bin` of them would.
+    let size = |file: &Path| if is_ogg(file) { ogg_sectors(file).map(|sectors| sectors * AUDIO_SECTOR) } else { std::fs::metadata(file).ok().map(|m| m.len()) };
+    parse(&String::from_utf8_lossy(&text), folder, &size)
 }
 
 /// Makes CD music the game's choice in a freshly unpacked disc, when the
@@ -235,7 +274,7 @@ mod tests {
         let sheet = parse(text, Path::new("/d"), &sizes(&[("a.bin", 3000 * AUDIO_SECTOR)])).unwrap();
         assert_eq!(sheet.starts, vec![0, 150 + 750, 150 + 1650, 150 + 3000]);
         assert_eq!(sheet.sounds[0], None);
-        assert_eq!(sheet.sounds[1], Some(Sound { file: "/d/a.bin".into(), offset: 750 * AUDIO_SECTOR, bytes: 750 * AUDIO_SECTOR }));
+        assert_eq!(sheet.sounds[1], Some(Sound { file: "/d/a.bin".into(), offset: 750 * AUDIO_SECTOR, bytes: 750 * AUDIO_SECTOR, ogg: false }));
         assert_eq!(sheet.sounds[2].as_ref().unwrap().bytes, (3000 - 1650) * AUDIO_SECTOR);
     }
 
@@ -248,10 +287,61 @@ mod tests {
         assert_eq!(sheet.sounds[1].as_ref().unwrap().bytes, 750 * AUDIO_SECTOR);
     }
 
+    /// A repacked game's disc: the data track as an ISO of 2048-byte sectors, and
+    /// each audio track in an Ogg file, the first after a two-second pregap.
+    #[test]
+    fn a_data_track_and_ogg_tracks() {
+        let text = "FILE \"t1.iso\" BINARY\n TRACK 01 MODE1/2048\n  INDEX 01 00:00:00\nFILE \"t2.ogg\" MP3\n TRACK 02 AUDIO\n  PREGAP 00:02:00\n  INDEX 01 00:00:00\nFILE \"t3.ogg\" MP3\n TRACK 03 AUDIO\n  INDEX 01 00:00:00\n";
+        let sheet = parse(text, Path::new("/d"), &sizes(&[("t1.iso", 1000 * 2048), ("t2.ogg", 500 * AUDIO_SECTOR), ("t3.ogg", 300 * AUDIO_SECTOR)])).unwrap();
+        // The data track's 1000 sectors, the pregap, then each track after the one before.
+        assert_eq!(sheet.starts, vec![0, 1150, 1650, 1950]);
+        assert_eq!(sheet.sounds[0], None);
+        assert_eq!(sheet.sounds[1], Some(Sound { file: "/d/t2.ogg".into(), offset: 0, bytes: 500 * AUDIO_SECTOR, ogg: true }));
+        assert!(sheet.sounds[2].as_ref().unwrap().ogg);
+    }
+
+    #[test]
+    fn an_ogg_file_can_only_play_whole() {
+        let size = sizes(&[("t.ogg", 500 * AUDIO_SECTOR)]);
+        // Two tracks in one Ogg file, or a track that starts inside it: no way to seek.
+        assert_eq!(parse("FILE \"t.ogg\" MP3\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 01:00:00\n", Path::new("/d"), &size), None);
+        assert_eq!(parse("FILE \"t.ogg\" MP3\n TRACK 01 AUDIO\n  INDEX 01 00:02:00\n", Path::new("/d"), &size), None);
+    }
+
+    /// The length of an Ogg file as the disc's sectors, from the sample rate in its
+    /// first page and the position in its last.
+    #[test]
+    fn an_ogg_files_length_in_sectors() {
+        let folder = std::env::temp_dir().join(format!("cue-ogg-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let ogg = |frames: i64| {
+            let mut bytes = b"OggS\0\x02".to_vec();
+            bytes.extend([0u8; 20]);
+            bytes.extend(b"\x01vorbis");
+            bytes.extend(0u32.to_le_bytes());
+            bytes.push(2);
+            bytes.extend(44100u32.to_le_bytes());
+            bytes.extend([0u8; 400]);
+            bytes.extend(b"OggS\0\x04");
+            bytes.extend(frames.to_le_bytes());
+            bytes.extend([0u8; 30]);
+            bytes
+        };
+        // 588 frames are one sector (44100 / 75); a part of one counts as a whole.
+        std::fs::write(folder.join("exact.ogg"), ogg(8_344_308)).unwrap();
+        std::fs::write(folder.join("part.ogg"), ogg(8_344_309)).unwrap();
+        std::fs::write(folder.join("not.ogg"), b"RIFF").unwrap();
+        assert_eq!(ogg_sectors(&folder.join("exact.ogg")), Some(14191));
+        assert_eq!(ogg_sectors(&folder.join("part.ogg")), Some(14192));
+        assert_eq!(ogg_sectors(&folder.join("not.ogg")), None);
+        assert_eq!(ogg_sectors(&folder.join("missing.ogg")), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn other_files_and_broken_sheets_give_nothing() {
         let size = sizes(&[("a.bin", 100 * AUDIO_SECTOR)]);
-        assert_eq!(parse("FILE \"t.ogg\" MP3\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n", Path::new("/d"), &size), None);
+        assert_eq!(parse("FILE \"t.wav\" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n", Path::new("/d"), &size), None);
         assert_eq!(parse("TRACK 01 AUDIO\n", Path::new("/d"), &size), None);
         assert_eq!(parse("FILE \"a.bin\" BINARY\n TRACK 01 AUDIO\n  INDEX 01 00:99:00\n", Path::new("/d"), &size), None);
         assert_eq!(parse("FILE \"missing.bin\" BINARY\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n", Path::new("/d"), &size), None);

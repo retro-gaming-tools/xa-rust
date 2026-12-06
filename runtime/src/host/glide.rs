@@ -141,12 +141,12 @@ impl Glide {
         cpu.fill(aux_lfb, (LFB_STRIDE * HEIGHT * 2) as u32, 0xff);
         let mut state = State::default();
         state.clip = [0, 0, WIDTH as i32, HEIGHT as i32];
-        // The window has OpenGL unless the player chose the processor or the
+        // The window has OpenGL unless `--drawing=processor` asked for none or the
         // machine has none. If the card can't be set up, the processor draws.
         let gpu = cpu.host.video.as_ref().and_then(|video| video.gl()).and_then(|gl| match Gpu::new(gl, scale) {
             Ok(gpu) => Some(gpu),
             Err(problem) => {
-                eprintln!("Glide is drawn by the processor: {problem}");
+                println!("Glide is drawn by the processor: {problem}");
                 None
             }
         });

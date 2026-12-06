@@ -9,8 +9,53 @@ use std::path::{Path, PathBuf};
 const ENGLISH: &[(&str, &str)] = &[("XA_3DFX.EXE", "english glide"), ("XA.EXE", "english software")];
 const GERMAN: &[(&str, &str)] = &[("XA.EXE", "german software")];
 const GERMAN_GLIDE: &str = "german glide";
+const PATCHED: &[(&str, &str)] = &[("XA_3DFX.EXE", "patched glide"), ("XA.EXE", "patched software")];
 const GLIDE: usize = 0;
 const SOFTWARE: usize = 1;
+
+/// A small ISO 9660 image holding these files in its top folder.
+fn iso(files: &[(&str, &str)]) -> Vec<u8> {
+    const SECTOR: usize = 2048;
+    fn record(name: &[u8], sector: usize, size: usize, flags: u8) -> Vec<u8> {
+        let mut record = vec![0u8; (33 + name.len() + 1) & !1];
+        record[0] = record.len() as u8;
+        record[2..6].copy_from_slice(&(sector as u32).to_le_bytes());
+        record[10..14].copy_from_slice(&(size as u32).to_le_bytes());
+        record[25] = flags;
+        record[32] = name.len() as u8;
+        record[33..33 + name.len()].copy_from_slice(name);
+        record
+    }
+    let mut image = vec![0u8; (19 + files.len()) * SECTOR];
+    image[16 * SECTOR + 1..16 * SECTOR + 6].copy_from_slice(b"CD001");
+    let top = record(&[0], 18, SECTOR, 2);
+    image[16 * SECTOR + 156..16 * SECTOR + 156 + top.len()].copy_from_slice(&top);
+    let mut at = 18 * SECTOR;
+    for (number, (file, contents)) in files.iter().enumerate() {
+        let entry = record(format!("{file};1").as_bytes(), 19 + number, contents.len(), 0);
+        image[at..at + entry.len()].copy_from_slice(&entry);
+        at += entry.len();
+        let data = (19 + number) * SECTOR;
+        image[data..data + contents.len()].copy_from_slice(contents.as_bytes());
+    }
+    image
+}
+
+/// The parts of an Ogg Vorbis file that give its length: the sample rate in the first page
+/// and the number of frames in the last.
+fn ogg(frames: i64) -> Vec<u8> {
+    let mut bytes = b"OggS\0\x02".to_vec();
+    bytes.extend([0u8; 20]);
+    bytes.extend(b"\x01vorbis");
+    bytes.extend(0u32.to_le_bytes());
+    bytes.push(2);
+    bytes.extend(44100u32.to_le_bytes());
+    bytes.extend([0u8; 400]);
+    bytes.extend(b"OggS\0\x04");
+    bytes.extend(frames.to_le_bytes());
+    bytes.extend([0u8; 30]);
+    bytes
+}
 
 struct Player {
     game: Game,
@@ -34,6 +79,8 @@ impl Player {
             module("XA.EXE@1.1", ENGLISH[1].1, "English CD 1.1.0"),
             module("XA.EXE@de", GERMAN[0].1, "German CD 1.0.1"),
             module("XA_3DFX.EXE@de", GERMAN_GLIDE, "German 3dfx patch 1.1.0"),
+            module("XA_3DFX.EXE", PATCHED[0].1, "version 1.23 (patched)"),
+            module("XA.EXE", PATCHED[1].1, "version 1.22 (patched)"),
         ];
         let game = Game {
             title: "Test",
@@ -59,35 +106,34 @@ impl Player {
 
     /// A folder with a `.cue` and the ISO 9660 `.bin` it names; returns the `.cue`.
     fn disc(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
-        const SECTOR: usize = 2048;
-        fn record(name: &[u8], sector: usize, size: usize, flags: u8) -> Vec<u8> {
-            let mut record = vec![0u8; (33 + name.len() + 1) & !1];
-            record[0] = record.len() as u8;
-            record[2..6].copy_from_slice(&(sector as u32).to_le_bytes());
-            record[10..14].copy_from_slice(&(size as u32).to_le_bytes());
-            record[25] = flags;
-            record[32] = name.len() as u8;
-            record[33..33 + name.len()].copy_from_slice(name);
-            record
-        }
-        let mut image = vec![0u8; (19 + files.len()) * SECTOR];
-        image[16 * SECTOR + 1..16 * SECTOR + 6].copy_from_slice(b"CD001");
-        let top = record(&[0], 18, SECTOR, 2);
-        image[16 * SECTOR + 156..16 * SECTOR + 156 + top.len()].copy_from_slice(&top);
-        let mut at = 18 * SECTOR;
-        for (number, (file, contents)) in files.iter().enumerate() {
-            let entry = record(format!("{file};1").as_bytes(), 19 + number, contents.len(), 0);
-            image[at..at + entry.len()].copy_from_slice(&entry);
-            at += entry.len();
-            let data = (19 + number) * SECTOR;
-            image[data..data + contents.len()].copy_from_slice(contents.as_bytes());
-        }
         let folder = self.root.join(name);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(format!("{name}.bin")), image).unwrap();
+        std::fs::write(folder.join(format!("{name}.bin")), iso(files)).unwrap();
         let cue = folder.join(format!("{name}.cue"));
         std::fs::write(&cue, format!("FILE \"{name}.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n")).unwrap();
         cue
+    }
+
+    /// A repacked game as made for DOSBox: the installed game in `HDD/BLUEBYTE/EXTREME` and the
+    /// CD in `CD`, a `.cue` with an ISO and one Ogg file for the audio track. Returns the
+    /// folder that holds both.
+    fn package(&self, name: &str, installed: &[(&str, &str)], on_the_disc: &[(&str, &str)]) -> PathBuf {
+        let top = self.root.join(name);
+        self.folder(&top.join("HDD/BLUEBYTE/EXTREME"), installed);
+        std::fs::create_dir_all(top.join("HDD/BLUEBYTE/EXTREME/SAVEGAME")).unwrap();
+        let cd = top.join("CD");
+        std::fs::create_dir_all(&cd).unwrap();
+        std::fs::write(cd.join("track01.iso"), iso(on_the_disc)).unwrap();
+        // 14191 sectors of 588 frames, as the real disc's second track is.
+        std::fs::write(cd.join("track02.ogg"), ogg(8_344_308)).unwrap();
+        let sheet = "FILE \"track01.iso\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\nFILE \"track02.ogg\" MP3\n  TRACK 02 AUDIO\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n";
+        std::fs::write(cd.join("track01.cue"), sheet).unwrap();
+        top
+    }
+
+    /// The folder beside the program that this port unpacks into, with `ending`.
+    fn own_folder(&self, ending: &str) -> PathBuf {
+        self.beside.join(format!("{}{ending}", loader::own_folder_name()))
     }
 
     fn folder(&self, path: &Path, files: &[(&str, &str)]) {
@@ -102,6 +148,7 @@ impl Player {
             folder: folder.display().to_string(),
             scale: 3,
             fullscreen: false,
+            vsync: true,
             processor: false,
             anisotropy: crate::loader::DEFAULT_ANISOTROPY,
             xdg: false,
@@ -154,7 +201,7 @@ fn german_image_over_an_english_game_runs_german_software() {
     assert_eq!(status, ("Found: German CD 1.0.1, disc image".to_string(), true));
     assert_eq!(settings.renderer, SOFTWARE);
     let runs = player.start(&settings);
-    assert_eq!(runs, player.beside.join("game-german-cd-1-0-1"));
+    assert_eq!(runs, player.own_folder(""));
     assert_eq!(contents(&runs, "XA.EXE"), GERMAN[0].1);
     assert_eq!(contents(&english, "XA.EXE"), ENGLISH[1].1);
 }
@@ -244,8 +291,8 @@ fn every_way_of_picking_replaces_the_saved_folder() {
 #[test]
 fn a_folder_in_the_way_is_left_alone() {
     let player = Player::new("in-the-way");
-    player.folder(&player.beside.join("game"), ENGLISH);
-    let blocked = player.beside.join("game-german-cd-1-0-1");
+    player.folder(&player.own_folder(""), ENGLISH);
+    let blocked = player.own_folder("-german-cd-1-0-1");
     player.folder(&blocked, &[("NOTES.TXT", "the player's")]);
     let mut settings = player.settings(Path::new(""));
     player.pick(&mut settings, &player.disc("german", GERMAN));
@@ -260,5 +307,152 @@ fn an_image_of_something_else_is_refused() {
     let mut settings = player.settings(Path::new(""));
     assert!(!player.pick(&mut settings, &player.disc("other", &[("OTHER.EXE", "other")])).1);
     assert!(prepare_start(&player.game, &settings, &mut |_, _| {}).is_err());
-    assert!(!player.beside.join("game").exists());
+    assert!(!player.own_folder("").exists());
+}
+
+#[test]
+fn another_ports_game_folder_is_left_alone() {
+    let player = Player::new("other-port");
+    let theirs = player.beside.join("game");
+    player.folder(&theirs, &[("OTHER.EXE", "other")]);
+    let mut settings = player.settings(Path::new(""));
+    player.pick(&mut settings, &player.disc("english", ENGLISH));
+
+    assert_eq!(player.start(&settings), player.own_folder(""));
+    assert_eq!(contents(&theirs, "OTHER.EXE"), "other");
+}
+
+#[test]
+fn an_old_settings_file_counts_only_for_this_games_folder() {
+    let player = Player::new("old-settings");
+    let ours = player.root.join("installed");
+    player.folder(&ours, GERMAN);
+    let theirs = player.root.join("other-port");
+    player.folder(&theirs, &[("OTHER.EXE", "other")]);
+    // `settings.ini`, which every port's launcher wrote before each had its own name.
+    let write_old = |folder: &Path| {
+        let text = format!("{SETTINGS_HEADER}folder={}\nscale=5\n", folder.display());
+        std::fs::write(player.beside.join(OLD_SETTINGS_FILE), text).unwrap();
+    };
+
+    write_old(&theirs);
+    let ignored = player.next_launch();
+    assert_eq!((ignored.folder.as_str(), ignored.scale), ("", 3));
+    write_old(&ours);
+    let taken = player.next_launch();
+    assert_eq!((Path::new(&taken.folder), taken.scale), (ours.as_path(), 5));
+}
+
+#[test]
+fn a_saved_cpu_drawing_no_longer_counts() {
+    let player = Player::new("drawing");
+    let installed = player.root.join("installed");
+    player.folder(&installed, ENGLISH);
+    // As 0.61-beta and earlier saved the launcher's row "3D drawn by".
+    let text = format!("{SETTINGS_HEADER}folder={}\nscale=5\ndrawing=processor\n", installed.display());
+    std::fs::write(player.beside.join(settings_file()), text).unwrap();
+    let settings = player.next_launch();
+    assert_eq!((settings.scale, settings.processor), (5, false));
+    save(&player.game, &settings);
+    let saved = std::fs::read_to_string(player.beside.join(settings_file())).unwrap();
+    assert!(!saved.contains("drawing="), "{saved}");
+}
+
+/// The folder of a repacked game, as the player picks it, is the whole game: the installed
+/// programs run over the CD's files, with the CD's music kept where it is.
+#[test]
+fn a_repacked_game_is_put_together_at_start() {
+    let player = Player::new("repack");
+    let package = player.package("package", &[("XA_3DFX.EXE", PATCHED[0].1), ("XA.EXE", PATCHED[1].1), ("INIT.CFG", "MUSIC=CD_AUDIO\r\n")], &[("XA_3DFX.EXE", ENGLISH[0].1), ("XA.EXE", ENGLISH[1].1), ("LEVEL.DAT", "from the disc")]);
+    let mut settings = player.settings(Path::new(""));
+
+    let status = player.pick(&mut settings, &package);
+    assert_eq!(status, ("Found: version 1.23 (patched), repacked".to_string(), true));
+    assert_eq!(settings.folder, package.display().to_string());
+    assert!(loader::renderer_available(&player.game, &settings.folder, GLIDE));
+    assert!(loader::renderer_available(&player.game, &settings.folder, SOFTWARE));
+
+    let runs = player.start(&settings);
+    assert_eq!(runs, player.own_folder(""));
+    // The installed programs, not the disc's, and the files only the disc has.
+    assert_eq!(contents(&runs, "XA_3DFX.EXE"), PATCHED[0].1);
+    assert_eq!(contents(&runs, "XA.EXE"), PATCHED[1].1);
+    assert_eq!(contents(&runs, "LEVEL.DAT"), "from the disc");
+    assert!(runs.join("SAVEGAME").is_dir());
+    assert!(loader::check_files(&player.game, &runs.display().to_string()).is_ok());
+    // The disc's music stays in the player's files: the sheet points at them, and counts the
+    // data track, the pregap and the Ogg file's 14191 sectors.
+    let sheet = crate::host::cue::load(&runs.join("disc.cue")).expect("the sheet is kept");
+    assert_eq!(sheet.starts.len(), 3);
+    assert_eq!(sheet.starts[2] - sheet.starts[1], 14191);
+    let sound = sheet.sounds[1].as_ref().unwrap();
+    assert!(sound.ogg && sound.file == std::fs::canonicalize(package.join("CD/track02.ogg")).unwrap());
+}
+
+/// The folder above the installed game isn't the installed game. In the real game, the
+/// `recompInstall` fallback (`EXTREME`) makes it look like it holds the programs, and a repack
+/// that took it copied the wrong files: the disc's 1.1 programs ran, not the patched ones.
+#[test]
+fn the_installed_game_is_the_folder_with_the_program_in_it() {
+    let player = Player::new("repack-install");
+    let package = player.package("package", &[("XA_3DFX.EXE", PATCHED[0].1)], &[("XA_3DFX.EXE", ENGLISH[0].1)]);
+    let installed = package.join("HDD/BLUEBYTE/EXTREME");
+    assert!(loader::holds_programs_itself(&player.game, &installed));
+    assert!(!loader::holds_programs_itself(&player.game, installed.parent().unwrap()));
+    assert!(!loader::holds_programs_itself(&player.game, &package));
+    // A program of another version in a folder isn't the game either.
+    let other = package.join("HDD/OTHER");
+    player.folder(&other, &[("XA_3DFX.EXE", "something else")]);
+    assert!(!loader::holds_programs_itself(&player.game, &other));
+    let repack = loader::repack_in(&player.game, &package).unwrap();
+    assert_eq!(repack.install, installed);
+    assert_eq!(repack.image, package.join("CD/track01.cue"));
+}
+
+#[test]
+fn a_repacked_game_keeps_its_saves_and_is_found_again() {
+    let player = Player::new("repack-again");
+    let package = player.package("package", &[("XA_3DFX.EXE", PATCHED[0].1)], &[("XA_3DFX.EXE", ENGLISH[0].1)]);
+    let mut settings = player.settings(Path::new(""));
+    player.pick(&mut settings, &package);
+    let runs = player.start(&settings);
+    std::fs::write(runs.join("SAVEGAME/P0L01M02.BIN"), "progress").unwrap();
+
+    // The next launch: the saved folder, the same game folder, nothing put together twice.
+    let again = player.next_launch();
+    assert_eq!(Path::new(&again.folder), std::fs::canonicalize(&package).unwrap());
+    assert_eq!(player.start(&again), runs);
+    assert_eq!(contents(&runs, "SAVEGAME/P0L01M02.BIN"), "progress");
+}
+
+/// The parts of a repack picked on their own are what they were before: the installed game is
+/// a game folder, and the CD's folder is the English disc. Nothing guesses that a game
+/// folder and a disc image that happen to be near each other belong together.
+#[test]
+fn the_parts_of_a_repack_picked_alone_stay_what_they_are() {
+    let player = Player::new("repack-inside");
+    let package = player.package("package", &[("XA_3DFX.EXE", PATCHED[0].1)], &[("XA_3DFX.EXE", ENGLISH[0].1)]);
+    let mut settings = player.settings(Path::new(""));
+    let installed = package.join("HDD/BLUEBYTE/EXTREME");
+    let status = player.pick(&mut settings, &installed);
+    assert_eq!(status, ("Found: version 1.23 (patched)".to_string(), true));
+    assert_eq!(Path::new(&settings.folder), installed);
+    let status = player.pick(&mut settings, &package.join("CD"));
+    assert_eq!(status, ("Found: English CD 1.1.0, disc image".to_string(), true));
+}
+
+#[test]
+fn a_repack_needs_both_the_game_and_its_disc() {
+    let player = Player::new("repack-parts");
+    // The game with no CD beside it is the game as before (it runs, and finds no CD).
+    let alone = player.root.join("alone");
+    player.folder(&alone.join("HDD/EXTREME"), &[("XA_3DFX.EXE", PATCHED[0].1)]);
+    assert!(loader::repack_in(&player.game, &alone).is_none());
+    // A CD of something else beside it isn't this game's CD.
+    let other = player.package("other", &[("XA_3DFX.EXE", PATCHED[0].1)], &[("GAME.EXE", "something else")]);
+    assert!(loader::repack_in(&player.game, &other).is_none());
+    // A folder that is a game itself is never a repack, whatever is beside it.
+    let plain = player.package("plain", &[], &[("XA_3DFX.EXE", ENGLISH[0].1)]);
+    player.folder(&plain, &[("XA_3DFX.EXE", PATCHED[0].1)]);
+    assert!(loader::repack_in(&player.game, &plain).is_none());
 }

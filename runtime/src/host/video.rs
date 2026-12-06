@@ -16,6 +16,7 @@ pub mod menu;
 
 const INIT_VIDEO: u32 = 0x20;
 const INIT_GAMEPAD: u32 = 0x2000;
+const WINDOW_FULLSCREEN: u64 = 0x1;
 const WINDOW_OPENGL: u64 = 0x2;
 const WINDOW_RESIZABLE: u64 = 0x20;
 const GL_CONTEXT_MAJOR_VERSION: c_int = 17;
@@ -171,12 +172,10 @@ impl GlScreen {
             return None;
         };
         let vsync = if std::env::var_os("RECOMP_NO_VSYNC").is_none() {
-            // Adaptive where the driver has it: a frame that misses a refresh
-            // goes up at once instead of waiting for the next. With plain
-            // vsync a game whose frames take a little over one refresh, as
-            // Extreme Assault's Glide missions did on the player's laptop,
-            // drops from 60 frames a second to 30.
-            set_interval(-1) || set_interval(1)
+            // Not adaptive vsync (-1), which shows a late frame at once and
+            // so tears it; the launcher's VSync row is the way out of
+            // waiting for the refresh.
+            set_interval(1)
         } else {
             set_interval(0);
             false
@@ -200,6 +199,9 @@ pub(crate) unsafe fn symbol<T: Copy>(library: Pointer, name: &str) -> T {
     std::mem::transmute_copy(&found)
 }
 
+/// How long a note from `host::show_note` stays on screen.
+const NOTE_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub struct Video {
     window: Pointer,
     /// Draws to the window, or with OpenGL to the surface that goes over the picture.
@@ -210,11 +212,15 @@ pub struct Video {
     /// The last frame shown: whether it was Glide's, and its swap or flip count.
     shown_frame: Option<(bool, u64)>,
     stats: bool,
+    /// A short line over the game and when it began (`host::show_note`).
+    note: Option<(String, Instant)>,
     frame_times: VecDeque<f32>,
     present_time: f32,
     fullscreen: bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
+    set_swap_interval: unsafe extern "C" fn(c_int) -> bool,
+    set_render_vsync: unsafe extern "C" fn(Pointer, c_int) -> bool,
     display_for_window: unsafe extern "C" fn(Pointer) -> u32,
     display_mode: unsafe extern "C" fn(u32) -> *const DisplayMode,
     /// Mouse buttons held, as SDL numbers them, one bit each.
@@ -281,13 +287,18 @@ impl Video {
             let choice = std::env::var("RECOMP_GLIDE").unwrap_or_default();
             let mut window = std::ptr::null_mut();
             let mut screen = None;
+            // The launcher, or --fullscreen, can ask for fullscreen. The window is made that
+            // way: switched afterwards, it shows as a window, off to one side, until the
+            // game first reads its events (Incubation; user, 2026-12-04).
+            let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
+            let flags = WINDOW_RESIZABLE | if fullscreen { WINDOW_FULLSCREEN } else { 0 };
             if choice != "cpu" {
                 let set_attribute: unsafe extern "C" fn(c_int, c_int) -> bool = symbol(library, "SDL_GL_SetAttribute");
                 let destroy_window: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroyWindow");
                 set_attribute(GL_CONTEXT_MAJOR_VERSION, 3);
                 set_attribute(GL_CONTEXT_MINOR_VERSION, 3);
                 set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_CORE);
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, WINDOW_RESIZABLE | WINDOW_OPENGL);
+                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags | WINDOW_OPENGL);
                 if !window.is_null() {
                     screen = GlScreen::open(library, window, choice == "gpu");
                     if screen.is_none() {
@@ -297,7 +308,7 @@ impl Video {
                 }
             }
             if window.is_null() {
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, WINDOW_RESIZABLE);
+                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags);
             }
             if window.is_null() {
                 return None;
@@ -328,12 +339,12 @@ impl Video {
             };
             hide_cursor();
             let set_fullscreen: unsafe extern "C" fn(Pointer, bool) -> bool = symbol(library, "SDL_SetWindowFullscreen");
-            // The launcher, or --fullscreen, can ask for it.
-            let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
             if fullscreen {
-                set_fullscreen(window, true);
+                // Wait until the system has made it so.
+                let sync: unsafe extern "C" fn(Pointer) -> bool = symbol(library, "SDL_SyncWindow");
+                sync(window);
             }
-            Some(Video {
+            let mut video = Video {
                 window,
                 renderer,
                 texture,
@@ -341,10 +352,13 @@ impl Video {
                 last_present: Instant::now(),
                 shown_frame: None,
                 stats: false,
+                note: None,
                 frame_times: VecDeque::with_capacity(STATS_FRAMES),
                 present_time: 0.0,
                 fullscreen,
                 vsync,
+                set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
+                set_render_vsync: symbol(library, "SDL_SetRenderVSync"),
                 display_for_window: symbol(library, "SDL_GetDisplayForWindow"),
                 display_mode: symbol(library, "SDL_GetCurrentDisplayMode"),
                 buttons: 0,
@@ -373,7 +387,18 @@ impl Video {
                 set_scale: symbol(library, "SDL_SetRenderScale"),
                 show_cursor: symbol(library, "SDL_ShowCursor"),
                 hide_cursor: symbol(library, "SDL_HideCursor"),
-            })
+            };
+            if fullscreen {
+                // With OpenGL on Wayland the buffer being drawn to can still have the size the
+                // window was made with while the window already reports the screen's: the next
+                // swap brings the new one. A first picture shown with that buffer is placed for
+                // the screen in the old size and stretched (Incubation's opening logo; user,
+                // 2026-12-04). So two black pictures go first.
+                for _ in 0..2 {
+                    video.present_gl(Picture::Last, false);
+                }
+            }
+            Some(video)
         }
     }
 }
@@ -403,6 +428,21 @@ impl Video {
     }
 
     pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+
+    /// Turns waiting for the display's refresh on or off while the game runs.
+    /// Returns whether it's on now: a driver can refuse either.
+    fn set_vsync(&mut self, wanted: bool) -> bool {
+        let done = unsafe {
+            match self.gl {
+                Some(_) => (self.set_swap_interval)(wanted as c_int),
+                None => (self.set_render_vsync)(self.renderer, wanted as c_int),
+            }
+        };
+        if done {
+            self.vsync = wanted;
+        }
         self.vsync
     }
 
@@ -531,6 +571,35 @@ impl Video {
             self.frame_times.pop_front();
         }
         self.frame_times.push_back(milliseconds);
+    }
+
+    /// Shows a line for `NOTE_TIME`, as `host::show_note` asks.
+    pub fn show_note(&mut self, text: &str) {
+        self.note = Some((text.to_string(), Instant::now()));
+    }
+
+    /// Whether a note is still to be shown.
+    fn note_showing(&self) -> bool {
+        self.note.as_ref().is_some_and(|(_, since)| since.elapsed() < NOTE_TIME)
+    }
+
+    /// Draws the note in the frame counter's style, below it when it shows.
+    fn draw_note(&self) {
+        const LEFT: f32 = 4.0;
+        const GLYPH: f32 = 8.0;
+        const BELOW_STATS: f32 = 86.0;
+        let Some((text, _)) = self.note.as_ref().filter(|_| self.note_showing()) else { return };
+        let top = if self.stats { BELOW_STATS } else { 4.0 };
+        let line = CString::new(text.as_str()).unwrap_or_default();
+        unsafe {
+            (self.set_blend)(self.renderer, BLEND_ALPHA);
+            (self.set_color)(self.renderer, 0, 0, 0, 225);
+            let panel = [LEFT - 2.0, top - 2.0, text.len() as f32 * GLYPH + 4.0, GLYPH + 4.0];
+            (self.fill_rect)(self.renderer, panel.as_ptr());
+            (self.set_color)(self.renderer, 255, 255, 255, 255);
+            (self.debug_text)(self.renderer, LEFT, top, line.as_ptr());
+            (self.set_blend)(self.renderer, BLEND_NONE);
+        }
     }
 
     fn draw_stats(&self) {
@@ -804,6 +873,36 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     }
 }
 
+/// Turns waiting for the display's refresh on or off, says which, and keeps the
+/// choice for the next start. Scripted runs don't keep it, so one test run can't
+/// change the next.
+fn toggle_vsync(cpu: &mut Cpu) {
+    use crate::host::hotkeys;
+    let Some(video) = cpu.host.video.as_mut() else { return };
+    let wanted = !video.vsync;
+    let on = video.set_vsync(wanted);
+    if on != wanted {
+        crate::host::show_note(cpu, "VSync can't be changed here");
+        return;
+    }
+    if !cpu.host.script.scripted {
+        crate::host::launcher::save_setting(cpu.host.title, "vsync", if on { "1" } else { "0" });
+    }
+    let key = hotkeys::display_name(hotkeys::key(hotkeys::VSYNC));
+    crate::host::show_note(cpu, &format!("VSync {} ({key})", if on { "on" } else { "off" }));
+}
+
+/// A script's `hotkey:NAME` step: does what pressing that hotkey's key does.
+pub fn script_hotkey(cpu: &mut Cpu, name: &str) {
+    use crate::host::hotkeys;
+    let Some(index) = hotkeys::HOTKEYS.iter().position(|hotkey| hotkey.name == name) else {
+        println!("no hotkey {name}");
+        return;
+    };
+    println!("hotkey {name}");
+    run_hotkey(cpu, hotkeys::action(hotkeys::key(index)), true);
+}
+
 /// Does what a hotkey (a key or controller button the launcher's "Hotkeys..." page set)
 /// stands for, on its press. True when it was one, so the game doesn't get it.
 fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
@@ -814,6 +913,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
     }
     match hotkey {
         hotkeys::STATS => toggle_stats(cpu),
+        hotkeys::VSYNC => toggle_vsync(cpu),
         hotkeys::FULLSCREEN => {
             if let Some(video) = cpu.host.video.as_mut() {
                 video.fullscreen = !video.fullscreen;
@@ -865,11 +965,15 @@ pub fn pump(cpu: &mut Cpu) {
             });
             if let Some(picture) = picture {
                 let started = Instant::now();
-                if video.stats {
+                let overlay = video.stats || video.note_showing();
+                if overlay {
                     video.clear_overlay();
+                }
+                if video.stats {
                     video.draw_stats();
                 }
-                video.present_gl(picture, video.stats);
+                video.draw_note();
+                video.present_gl(picture, overlay);
                 video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
                 cpu.host.presented += started.elapsed().as_secs_f64();
                 video.last_present = Instant::now();
@@ -893,6 +997,7 @@ pub fn pump(cpu: &mut Cpu) {
                 if video.stats {
                     video.draw_stats();
                 }
+                video.draw_note();
                 (video.render_present)(video.renderer);
             }
             // Smoothed, so the number can be read.

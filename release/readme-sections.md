@@ -1,8 +1,19 @@
+## Enhancements
+
+- **Native on Windows and Linux** (AppImage): no DOSBox or compatibility settings.
+- **Higher 3D resolution**: the 3Dfx (Glide) version from 640 x 480 up to 3840 x 2880 at 60 frames a second, drawn on the graphics card, with no 3Dfx card or Glide wrapper.
+- **Controller support**: a twin-stick layout for flying, set up and calibrated by the port, and the pointer in the menus ([controls](#controller)).
+- **3Dfx graphics for the German CD**: the port adds Blue Byte's 3Dfx patch, which today's Windows can't run.
+- **No installation**: pick a disc image, the disc's files, an installed game or a repacked game's folder. CD music plays straight from the image.
+- **Fullscreen or window**, switched with F11 at any time.
+- **A launcher** in the look of the game's menus, which finds and checks your game files.
+- **VSync on or off**, switched with F7 while you play.
+
 ## The launcher
 
 ![The launcher](release/launcher.png)
 
-The launcher opens before the game. Your choices are saved in `extreme-assault-rust.settings.ini` beside the program (beside the `.AppImage` file on Linux), and `--play` on the command line skips the launcher.
+The launcher opens before the game. Your choices are saved in `extreme-assault-rust.settings.ini` beside the program (beside the `.AppImage` file on Linux; see *Files kept* under *Advanced settings*), and `--play` on the command line skips the launcher.
 
 - **Game files**: where your copy of the game is. Click *Choose folder...* or press Enter to pick a folder, or drop a folder or disc image onto the window. The line below it says which version was found, or what's missing.
 - **Choose a disc image or game file**: pick a disc image or any file of the game.
@@ -11,20 +22,20 @@ The launcher opens before the game. Your choices are saved in `extreme-assault-r
 - **Display**: *Window* or *Fullscreen*.
 - **Renderer**: *Glide* (`XA_3DFX.EXE`, drawn by the port) or *Software* (`XA.EXE`, the game's own renderer). Renderers the chosen copy doesn't have are skipped, such as Glide on the German disc.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
-- **Hotkeys...**: change the port's own keys (fullscreen, frame counter): choose a row, press the new key or controller button (B cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F11 and F10.
+- **Hotkeys...**: change the port's own keys (fullscreen, frame counter, VSync): choose a row, press the new key or controller button (B cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F11, F10 and F7.
 - **Advanced settings...** opens a second page, described below.
-- **Start game** and **Quit**.
+- **Start game** and **Quit**. When something is wrong with the game files, or unpacking or copying a disc or adding the 3dfx patch fails, the whole message is shown on a page of its own (Up and Down or the wheel scroll a long one); *Start game* shows it again. *Copy to clipboard* on that page (or C, or X on a controller) copies the message with the version number, to paste into a report; on Linux, paste it before closing the launcher unless your desktop keeps a clipboard history.
 
 ### Advanced settings
 
 The defaults suit most machines. *Back* or Escape returns to the first page.
 
-- **3D drawn by**: *GPU (OpenGL)* (the default) or *CPU*, for Glide.
 - **Only 256-colour modes**, **Only low resolutions** and **Fixed texture memory**: the original's start-up options, described under *Supported versions*. Off by default.
+- **Files kept** (Linux only): *Beside program* (the default: `extreme-assault-rust.settings.ini`, `extreme-assault-rust.log` and unpacked or copied discs beside the `.AppImage`) or *Home (XDG)* (`~/.config/extreme-assault-rust` for the settings, `~/.local/share/extreme-assault-rust` for the log and the discs, or under `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME`; for AppImage managers that keep all AppImages in one folder). `--xdg` on the command line does the same. The choice is remembered. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
 
 The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to quit).
 
-In the game, **F11** switches between fullscreen and a window, and **F10** shows or hides a frame counter. The port starts in fullscreen unless the launcher's Display row says Window. **The hotkeys belong to the port**: the game never sees them, so they can't be used for anything in the game. Move or turn them off with the launcher's *Hotkeys...* row if you need those keys.
+In the game, **F11** switches between fullscreen and a window, and **F10** shows or hides a frame counter. The port starts in fullscreen unless the launcher's Display row says Window. **F7** turns VSync off and on, with a short note saying which: on (the default) shows each picture at the screen's refresh, so none is torn, and a frame that comes too late waits for the next refresh; off shows each picture at once, and it can tear (try it if a slow machine drops to half the screen's rate). The choice is kept for the next start, and `--vsync=off` or `--vsync=on` on the command line sets it too. **The hotkeys belong to the port**: the game never sees them, so they can't be used for anything in the game. Move or turn them off with the launcher's *Hotkeys...* row if you need those keys.
 
 ## Supported versions
 
@@ -34,6 +45,7 @@ The game came as two programs: `XA_3DFX.EXE` for 3Dfx (Glide) cards and `XA.EXE`
 |---|---|---|---|
 | English CD, E 1.1.0 | `7abb3557…` | `746bb06b…` | The English disc, as a disc image (`.cue`/`.bin`) or its files |
 | Patched 1.23 / 1.22 | `c24019df…` (1.23) | `952c865f…` (1.22) | An installed game with Blue Byte's updates applied |
+| Repacked 1.23 / 1.22 | `c24019df…` (1.23) | `952c865f…` (1.22) | A repacked game: the patched install and the English CD (as an `.iso` and Ogg files) in one folder; see *Starting* |
 | German CD, R 1.0.1 | `24f23a78…` (R 1.1.0, from the 3Dfx patch) | `e69a0492…` | The German disc, as a disc image or its files; for Glide, with the German 3Dfx patch added |
 
 The full SHA-256 values:
@@ -51,7 +63,7 @@ To see your program's value, open a terminal in the folder that holds it and run
 
 The German disc has no Glide program of its own: the launcher adds the one from Blue Byte's German 3Dfx patch. Other patch levels and other languages' discs aren't supported: their programs differ, and the launcher says which version it found.
 
-- **Glide** is drawn by the port at the resolution you choose (*3D resolution*), on the graphics card or the processor.
+- **Glide** is drawn by the port at the resolution you choose (*3D resolution*), on the graphics card through OpenGL 3.3. Without it, or with only a software OpenGL, the processor draws, which is slower at high resolutions; `extreme-assault-rust.log` says which of the two draws.
 - **Software** is the game's own renderer, at the game's own resolutions. Choose them in the game: *Options*, *Resolution Setup* lists all of its low- and high-resolution methods, in 256 colours or HiColor, as on a real VESA card.
 - The original's start-up options are rows on the launcher's advanced page, since a modern machine doesn't need them: *Only 256-colour modes* (`forbid16bitcolor`, what `LOWCOL.BAT` did), *Only low resolutions* (`forbidhires`, what `LOWMEM.BAT` did) and *Fixed texture memory* (`forbidautoalloc`). They're off by default, as with `START.BAT`. Two options aren't offered: `nonetwork`, because the port has no IPX network to switch off, and `ff` for force-feedback joysticks, which the port doesn't drive.
 
@@ -60,7 +72,7 @@ The German disc has no Glide program of its own: the launcher adds the one from 
 For Glide, the game folder needs `XA_3DFX.EXE` with one of the hashes in the table above. Nothing else from a 3Dfx patch is needed:
 
 - **English CD 1.1.0:** everything is on the disc. Use the disc image or the disc's files as they are; no patch.
-- **Patched 1.23:** use the folder Blue Byte's update left behind, with its `XA_3DFX.EXE` (`c24019df…`) and the `DATA` folder of the install. The update's `XA.EXE` (1.22) is the software program.
+- **Patched 1.23:** use the folder Blue Byte's update left behind, with its `XA_3DFX.EXE` (`c24019df…`) and the `DATA` folder of the install. The update's `XA.EXE` (1.22) is the software program. The game needs its CD as well, unless it's in a repacked game's folder (see *Starting*).
 - **`GLIDE2X.OVL` isn't needed.** That was the driver for a real Voodoo card; the port draws Glide itself and never loads it. It can be missing, or be another Glide wrapper's file.
 - **The 3Dfx cockpit pictures** (`DATA\GLOBAL\COCKPIT\3DFX\*.RLE`) come with the English disc and the install; keep them in place.
 - **German CD 1.0.1:** see the next section.
@@ -81,16 +93,19 @@ The patch is Pocket Soft's .RTPatch; the port reads it as worked out by [rtptool
 
 You don't install the game. In the launcher, pick your disc image, the game's folder or any file in it, or drop it on the window.
 
-A disc image is unpacked once, into a `game` folder beside the program, or into one named for the version (such as `game-german-cd-1-0-1`) when `game` holds something else, so each version keeps its own saves. The launcher remembers the image and offers the renderers that version has. Keep the image where it is: its CD music plays straight from it. A freshly unpacked disc starts with CD music and the controller switched on; a patched install keeps its own settings, except that controls still at the disc's defaults get the controller layout below.
+A disc image is unpacked once, into an `extreme-assault-rust-game` folder beside the program (or in `~/.local/share/extreme-assault-rust` with *Files kept* set to *Home (XDG)*), or into one named for the version too (such as `extreme-assault-rust-game-german-cd-1-0-1`) when the first holds something else, so each version keeps its own saves. A `game` folder that an earlier version made keeps being used. The launcher remembers the image and offers the renderers that version has. Keep the image where it is: its CD music plays straight from it. A freshly unpacked disc starts with CD music and the controller switched on; a patched install keeps its own settings, except that controls still at the disc's defaults get the controller layout below.
+
+### A repacked game
+
+Some repacks of the game, made to run in DOSBox, keep the installed, patched game (1.23 for Glide, 1.22 for software) in one folder and the CD in another: an `.iso` of the data track, a `.cue` sheet, and an Ogg file for each audio track. The installed game is only a part of the game, so it needs the CD, which a DOSBox repack mounts as a drive. Pick the folder that holds both, such as `HDD/BLUEBYTE/EXTREME` and `CD` side by side, in the launcher. It says "repacked" in the line under *Game files*, and Start does the rest: the `.iso` is unpacked once, as for any disc, with the installed game's files over it, and the CD music plays from the Ogg files, which stay where they are. Saves and settings are in the folder it makes, not in the repack. The CD has to be the English disc (E 1.1.0).
 
 ## What works
 
 - The menus, briefings and missions of all six zones, with each supported version.
-- Glide at 60 frames a second, and the software renderer.
-- Glide for the German CD, with the 3Dfx patch.
+- The Glide and software renderers.
 - Saving and loading, and saves made with the original.
 - Sound effects, CD music and MIDI music.
-- Mouse, keyboard and controller.
+- Mouse and keyboard.
 
 ### Controller
 
@@ -113,13 +128,15 @@ In the menus the D-pad is the arrow keys.
 
 In the menus the left stick moves the pointer (the right stick slowly), A clicks and B right-clicks.
 
+VSync (**F7** on the keyboard) has no button of its own; give it one with the launcher's *Hotkeys...* row.
+
 If the game's controls are reset in Adjust Controls, they're the disc's again (forward and back on the keyboard, height on the left stick) until the next start, which brings back the layout above. Controls you set yourself there stay as they are.
 
 ## Known limits
 
 - Radar zoom, the look-back view and the outside views stay on the keyboard.
-- A patched install can't use a disc image as its CD.
+- A patched install picked on its own can't use a disc image as its CD, only one in a repacked game's folder (see *A repacked game*).
 - No network play or force feedback.
 - The picture is 4:3.
 
-If something doesn't work, please open an issue and attach `extreme-assault-rust.log`, which is beside the program (beside the `.AppImage` file on Linux). After starting again, it's `extreme-assault-rust-previous.log`.
+If something doesn't work, please open an issue and attach `extreme-assault-rust.log`, which is beside the program (beside the `.AppImage` file on Linux, or in `~/.local/share/extreme-assault-rust` with *Files kept* set to *Home (XDG)*). After starting again, it's `extreme-assault-rust-previous.log`.

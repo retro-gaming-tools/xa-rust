@@ -25,6 +25,11 @@ pub const LOGICAL: u64 = 2048;
 const DESCRIPTOR_SECTOR: u64 = 16;
 const ROOT_RECORD: usize = 156;
 const FOLDER_FLAG: u8 = 2;
+/// A volume descriptor's types, in its first byte, and where a supplementary
+/// one says how its names are written.
+const SUPPLEMENTARY: u8 = 2;
+const LAST_DESCRIPTOR: u8 = 255;
+const ESCAPES: usize = 88;
 /// Deeper than any real disc, against images whose folders loop.
 const DEEPEST: usize = 16;
 
@@ -32,6 +37,8 @@ pub struct Disc {
     file: File,
     sector: u64,
     skip: u64,
+    /// The root folder of the long (Joliet) names, once `use_long_names` found it.
+    long_root: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +196,7 @@ impl Disc {
             let mut whole = vec![0u8; sector as usize];
             let found = file.seek(SeekFrom::Start(DESCRIPTOR_SECTOR * sector)).is_ok() && file.read_exact(&mut whole).is_ok();
             if found && &whole[skip as usize + 1..skip as usize + 6] == b"CD001" {
-                return Ok(Disc { file, sector, skip });
+                return Ok(Disc { file, sector, skip, long_root: None });
             }
         }
         Err(format!("{} isn't a CD image this can read", data.display()))
@@ -223,14 +230,40 @@ impl Disc {
         DiscFile { disc: self, entry: entry.clone(), at: 0 }
     }
 
-    /// Every file on the disc.
+    /// Every file on the disc, by its short names unless `use_long_names` was
+    /// asked for.
     pub fn files(&mut self) -> Vec<Entry> {
         let mut found = Vec::new();
-        if let Ok(descriptor) = self.read_sectors(DESCRIPTOR_SECTOR, LOGICAL) {
-            let (sector, size) = extent(&descriptor[ROOT_RECORD..]);
+        let root = self.long_root.or_else(|| {
+            let descriptor = self.read_sectors(DESCRIPTOR_SECTOR, LOGICAL).ok()?;
+            Some(extent(&descriptor[ROOT_RECORD..]))
+        });
+        if let Some((sector, size)) = root {
             self.walk(sector, size, String::new(), 0, &mut found);
         }
         found
+    }
+
+    /// Lists the disc by its long (Joliet) names from here on, as Windows
+    /// shows it, and says whether it has them. A disc can spell a folder's
+    /// short name unlike its long one, such as `CU~00001` for `Cuts`. Not for
+    /// a DOS game, which sees the short names.
+    pub fn use_long_names(&mut self) -> bool {
+        // The volume descriptors follow each other, up to the closing one.
+        for sector in DESCRIPTOR_SECTOR..DESCRIPTOR_SECTOR + 16 {
+            let Ok(descriptor) = self.read_sectors(sector, LOGICAL) else { break };
+            if &descriptor[1..6] != b"CD001" || descriptor[0] == LAST_DESCRIPTOR {
+                break;
+            }
+            // Joliet is a supplementary descriptor whose escape sequence names
+            // one of the three levels of UCS-2.
+            let escape = &descriptor[ESCAPES..ESCAPES + 3];
+            if descriptor[0] == SUPPLEMENTARY && [b"%/@", b"%/C", b"%/E"].iter().any(|&level| escape == level) {
+                self.long_root = Some(extent(&descriptor[ROOT_RECORD..]));
+                return true;
+            }
+        }
+        false
     }
 
     fn walk(&mut self, sector: u64, size: u64, folder: String, depth: usize, found: &mut Vec<Entry>) {
@@ -252,11 +285,17 @@ impl Disc {
             if name == [0] || name == [1] {
                 continue; // The folder itself, and the one above it.
             }
-            let text: String = name.iter().map(|&byte| byte as char).collect();
+            let text: String = if self.long_root.is_some() {
+                // Joliet: two bytes a character, the high one first.
+                let units: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                name.iter().map(|&byte| byte as char).collect()
+            };
             let text = text.split(';').next().unwrap_or_default().trim_end_matches('.').to_string();
             // Names come from the image, and mustn't lead out of a folder,
             // nor name a drive on Windows.
-            if text.is_empty() || text == ".." || text.contains(['/', '\\', ':']) {
+            if text.is_empty() || text == ".." || text.contains(['/', '\\', ':', '\0']) {
                 continue;
             }
             let (sector, size) = extent(record);
@@ -314,6 +353,16 @@ fn extent(record: &[u8]) -> (u64, u64) {
     (number(2) + record[1] as u64, number(10))
 }
 
+/// The folder a copy is made in, beside `target`: its name with `.what` added.
+/// Not `with_extension`, which would cut a name at its last dot, so that two
+/// targets could share one such folder.
+fn half_done(target: &Path, what: &str) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(what);
+    target.with_file_name(name)
+}
+
 /// What a game adds to a copy before it's taken as whole, run on the half-done
 /// folder: Z unpacks its `Z.PAC` there.
 pub type Finish<'a> = &'a mut dyn FnMut(&Path) -> Result<(), String>;
@@ -328,10 +377,15 @@ pub fn unpack(image: &Path, target: &Path, progress: &mut dyn FnMut(u64, u64)) -
 
 /// `unpack`, with the game's own step before the copy is taken as whole.
 pub fn unpack_with(image: &Path, target: &Path, progress: &mut dyn FnMut(u64, u64), finish: Finish) -> Result<(), String> {
-    let mut disc = Disc::open(image)?;
+    unpack_disc(Disc::open(image)?, target, progress, finish)
+}
+
+/// `unpack_with` for a disc the game opened itself, such as one it asked for
+/// the long names.
+pub fn unpack_disc(mut disc: Disc, target: &Path, progress: &mut dyn FnMut(u64, u64), finish: Finish) -> Result<(), String> {
     let files = disc.files();
     let total: u64 = files.iter().map(|entry| entry.size).sum();
-    let partial = target.with_extension("unpacking");
+    let partial = half_done(target, "unpacking");
     let failed = |error: std::io::Error| format!("The disc couldn't be unpacked into {}: {error}", target.display());
     let _ = std::fs::remove_dir_all(&partial);
     let mut written = 0;
@@ -373,7 +427,7 @@ pub fn copy_folder_with(source: &Path, target: &Path, progress: &mut dyn FnMut(u
     let mut files = Vec::new();
     list(source, 0, &mut files).map_err(|error| format!("{} can't be read: {error}", source.display()))?;
     let total: u64 = files.iter().map(|(_, size)| size).sum();
-    let partial = target.with_extension("copying");
+    let partial = half_done(target, "copying");
     let failed = |error: std::io::Error| format!("The game couldn't be copied into {}: {error}", target.display());
     let _ = std::fs::remove_dir_all(&partial);
     let mut written = 0;
@@ -462,6 +516,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `image` with a Joliet descriptor in sector 17, whose root (sector 23)
+    /// names the folder `DATA` "Long Data".
+    fn joliet() -> Vec<u8> {
+        fn record(name: &[u8], at: u32, size: u32, folder: bool) -> Vec<u8> {
+            let mut record = vec![0u8; 33 + name.len() + (name.len() + 1) % 2];
+            record[0] = record.len() as u8;
+            record[2..6].copy_from_slice(&at.to_le_bytes());
+            record[10..14].copy_from_slice(&size.to_le_bytes());
+            record[25] = if folder { FOLDER_FLAG } else { 0 };
+            record[32] = name.len() as u8;
+            record[33..33 + name.len()].copy_from_slice(name);
+            record
+        }
+        fn wide(name: &str) -> Vec<u8> {
+            name.encode_utf16().flat_map(u16::to_be_bytes).collect()
+        }
+        let mut out = image(2048, 0);
+        out.resize(25 * 2048, 0);
+        let mut descriptor = vec![0u8; 2048];
+        descriptor[0] = SUPPLEMENTARY;
+        descriptor[1..6].copy_from_slice(b"CD001");
+        descriptor[ESCAPES..ESCAPES + 3].copy_from_slice(b"%/E");
+        let root = record(&[0], 23, 2048, true);
+        descriptor[ROOT_RECORD..ROOT_RECORD + root.len()].copy_from_slice(&root);
+        out[17 * 2048..18 * 2048].copy_from_slice(&descriptor);
+        let mut folder = Vec::new();
+        for part in [record(&[0], 23, 2048, true), record(&wide("GAME.EXE;1"), 20, 3, false), record(&wide("Long Data"), 24, 2048, true)] {
+            folder.extend(part);
+        }
+        out[23 * 2048..23 * 2048 + folder.len()].copy_from_slice(&folder);
+        let inner = record(&wide("niveau é.dat;1"), 21, 3000, false);
+        out[24 * 2048..24 * 2048 + inner.len()].copy_from_slice(&inner);
+        out
+    }
+
+    #[test]
+    fn long_names_only_when_asked_for() {
+        let dir = scratch("joliet");
+        let path = dir.join("long.iso");
+        std::fs::write(&path, joliet()).unwrap();
+        let names = |disc: &mut Disc| disc.files().into_iter().map(|entry| entry.path).collect::<Vec<_>>();
+        let mut disc = Disc::open(&path).unwrap();
+        assert_eq!(names(&mut disc), ["GAME.EXE", "DATA/LEVEL.DAT"]);
+        assert!(disc.use_long_names());
+        assert_eq!(names(&mut disc), ["GAME.EXE", "Long Data/niveau é.dat"]);
+        let target = dir.join("game");
+        unpack_disc(disc, &target, &mut |_, _| {}, &mut |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(target.join("Long Data/niveau é.dat")).unwrap().len(), 3000);
+        // A disc without them stays as it is.
+        let plain = dir.join("plain.iso");
+        std::fs::write(&plain, image(2048, 0)).unwrap();
+        let mut disc = Disc::open(&plain).unwrap();
+        assert!(!disc.use_long_names());
+        assert_eq!(names(&mut disc), ["GAME.EXE", "DATA/LEVEL.DAT"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reads_a_file_a_part_at_a_time() {
         let dir = scratch("entry");
@@ -522,6 +633,15 @@ mod tests {
         assert!(!dir.join("game.copying").exists());
         assert!(!is_image(&source));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_half_done_copy_keeps_the_whole_name() {
+        let beside = Path::new("games");
+        assert_eq!(half_done(&beside.join("z-rust-game"), "unpacking"), beside.join("z-rust-game.unpacking"));
+        // A renamed program can have dots: two such targets don't share a folder.
+        assert_eq!(half_done(&beside.join("port.a-game"), "copying"), beside.join("port.a-game.copying"));
+        assert_ne!(half_done(&beside.join("port.a-game"), "copying"), half_done(&beside.join("port.b-game"), "copying"));
     }
 
     #[test]

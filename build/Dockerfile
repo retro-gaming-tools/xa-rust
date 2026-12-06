@@ -46,3 +46,13 @@ RUN set -eux; \
     chmod +x /usr/local/bin/appimagetool; \
     mkdir -p /opt/cargo/registry; \
     chmod -R a+rwX /opt/cargo
+
+# OpenAL Soft, for a game with 3D sound ("recompOpenAl" in recomp.json, which
+# ../build.sh passes on).
+ARG OPENAL=false
+COPY openal.sh /opt/openal.sh
+RUN set -eu; \
+    if [ "$OPENAL" = true ]; then \
+        bash /opt/openal.sh linux /opt/openal; \
+        bash /opt/openal.sh windows /opt/openal-windows; \
+    fi

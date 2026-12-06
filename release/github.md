@@ -1,35 +1,34 @@
 Extreme Assault Recompiled: Extreme Assault (Blue Byte, 1997) as a native Windows and Linux program, translated statically from the original into Rust, on a runtime built on SDL3. The coding was done by AI (Claude, by Anthropic). The testing was done by a human.
 
-**You need your own copy of Extreme Assault**: the English CD (E 1.1.0), the German CD (R 1.0.1), or a copy patched to 1.23. No game data is included.
+**You need your own copy of Extreme Assault**: the English CD (E 1.1.0), the German CD (R 1.0.1), a copy patched to 1.23, or a repacked version of it. No game data is included.
 
-## Changes in 0.61-beta
+## Changes in 0.62-beta
 
-- The game can play from a real CD or DVD drive: choose the drive (or a file on the disc) as the game.
-- Disc images are recognised more reliably.
-- *Skip launcher next time*: a new launcher row that starts the game straight away from then on. `--launcher`, or Shift held while the port starts, brings the launcher back.
-- *Hotkeys...*: the port's own keys (fullscreen F11, frame counter F10) can be moved to other keys or controller buttons, or turned off.
-- Glide on the graphics card uses 16x anisotropic filtering on textures the game filters.
-- The settings and the log are named after the program: `extreme-assault-rust.settings.ini` and `extreme-assault-rust.log`, so two ports in one folder keep their own. An existing `settings.ini` is still read.
-- The log records the command line and the SHA-256 value of each game program the port checked.
-- The README lists the programs' full SHA-256 values and how to check them, and says that the F keys the port keeps can't be used in the game.
-- A new controller layout in missions: the left stick flies forward and back and strafes, the right stick turns, LT and RT go down and up, LB fires the smart bomb and RB the freeze bomb, and the D-pad looks around the cockpit. RB no longer shows the frame counter.
-- Holding Back for a second ends a won mission, as F12 does. A short press of Back answers "yes" to the game's questions (Y, or J in the German game).
-- The controller's pointer reaches the whole menu screen. It stopped in a box in the upper part.
-- After *Reset to Default* in Adjust Controls, a message in the look of the game's menus says that the controller's layout works again after a restart, and the next start brings it back.
+- **A repacked version of the game works.** Repacks made for DOSBox keep the patched game (1.23 for Glide, 1.22 for software) in one folder and the CD in another, as an `.iso` with an Ogg file for each audio track. Choose the folder that holds both: the launcher says "repacked", Start puts the game together once, and the CD music plays from the Ogg files, which stay where they are. Saves are kept in the port's own folder, not in the repack.
+- `./regenerate.sh` works for this game. It takes one or more folders, finds each of the game's programs in them by SHA-256 (the installed game, an unpacked disc, the files of the 3Dfx patch), checks every program it finds against its folder in `programs/`, and lists the others as not checked, so a copy of one version is enough. `./changes.sh` gives a line for each program instead of the translated code.
+- `programs/xa_3dfx/src/code/chunk_010.rs`, a file from an earlier translation that nothing used, is removed.
+- Scratching and crackling in the sound is fixed: a little less sound was made than the sound card played, and the gaps that left were audible. This was worst while the game loads.
+- The launcher's row *3D drawn by* is gone: the graphics card draws the Glide renderer's 3D wherever it has OpenGL 3.3, and an earlier choice of *CPU* no longer counts. Without OpenGL 3.3 the CPU still draws by itself, and `extreme-assault-rust.log` says which of the two draws.
+- Launcher texts that ran off the window or lost their beginning are shown whole, such as on the *Hotkeys...* page.
+- **F7** turns VSync off and on while you play, with a short note saying which, and the choice is kept for the next start. It's on by default. The key can be moved on the launcher's *Hotkeys...* page, and `--vsync=off` or `--vsync=on` on the command line works too.
+- VSync no longer tears a frame that comes too late: it waits for the next refresh. If a slow machine drops to half the screen's rate, turn VSync off with F7.
+- Starting in fullscreen no longer shows the game for a moment as a window first, and the first pictures are placed for the full screen from the start.
+- The launcher shows error messages in full, on a page of their own, where it used to cut them to one line, with a button that copies the message to the clipboard. *Start game* shows the message again.
+- A change of the *Files kept* row counts at once: a disc unpacked or copied right after it no longer goes to the old place.
 
 The full history is in `CHANGELOG.md`.
 
 ## Downloads
 
-- `extreme-assault-rust-0.61-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
-- `extreme-assault-rust-0.61-beta-linux-x64.AppImage`: make it executable and start it.
-- `extreme-assault-rust-0.61-beta-SHA256SUMS.txt`: checksums of both.
+- `extreme-assault-rust-0.62-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
+- `extreme-assault-rust-0.62-beta-linux-x64.AppImage`: make it executable and start it.
+- `extreme-assault-rust-0.62-beta-SHA256SUMS.txt`: checksums of both.
 
 In the launcher, pick your disc image or game folder, or drop it onto the window.
 
 ## Features
 
-- The 3Dfx Glide renderer, drawn by the port on the GPU (OpenGL) or the CPU, at higher resolutions than the original, with no 3Dfx card or Glide wrapper. The original software renderer is still available.
+- The 3Dfx Glide renderer, drawn by the port on the GPU (OpenGL 3.3, with the CPU standing in where there's none), at higher resolutions than the original, with no 3Dfx card or Glide wrapper. The original software renderer is still available.
 - The original start-up options in the launcher.
 
 ## Status

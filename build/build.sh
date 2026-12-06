@@ -33,6 +33,12 @@ cp /opt/sdl3-windows/bin/SDL3.dll "$stage/$program/"
 cp release/README.txt "$stage/$program/$program-README.txt" 2>/dev/null || true
 cp CHANGELOG.md "$stage/$program/$program-CHANGELOG.txt" 2>/dev/null || true
 cp /opt/sdl3-windows/share/licenses/SDL3/LICENSE.txt "$stage/$program/SDL3-LICENSE.txt"
+# OpenAL Soft, in an image built with it (a game with 3D sound).
+if [[ -d /opt/openal-windows ]]; then
+    cp /opt/openal-windows/bin/OpenAL32.dll "$stage/$program/"
+    mkdir "$stage/$program/OpenAL-Soft-licences"
+    cp /opt/openal-windows/share/licenses/openal-soft/* "$stage/$program/OpenAL-Soft-licences/"
+fi
 find "$stage" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 windows=$dist/$program-$version-windows-x64.zip
 rm -f "$windows"
@@ -44,6 +50,10 @@ strip -o "$appdir/usr/bin/$program" "target/x86_64-unknown-linux-gnu/release/$pr
 cp -L /opt/sdl3/lib/libSDL3.so.0 "$appdir/usr/lib/"
 mkdir -p "$appdir/usr/share/licenses/SDL3"
 cp /opt/sdl3/share/licenses/SDL3/LICENSE.txt "$appdir/usr/share/licenses/SDL3/"
+if [[ -d /opt/openal ]]; then
+    cp -L /opt/openal/lib/libopenal.so.1 "$appdir/usr/lib/"
+    cp -r /opt/openal/share/licenses/openal-soft "$appdir/usr/share/licenses/"
+fi
 cp icon.png "$appdir/$program.png"
 cp icon.png "$appdir/.DirIcon"
 cat >"$appdir/$program.desktop" <<EOF
@@ -69,6 +79,15 @@ rm -f "$linux"
 appimagetool --no-appstream --runtime-file /opt/appimage-runtime "$appdir" "$linux" >/dev/null
 rm -rf "$stage"
 
-(cd "$dist" && sha256sum "$(basename "$windows")" "$(basename "$linux")" >"$program-$version-SHA256SUMS.txt")
+# OpenAL Soft is LGPL: its source is handed out with the programs that hold it.
+sources=()
+if [[ -d /opt/openal ]]; then
+    for archive in /opt/openal/share/openal-soft-source/*.tar.bz2; do
+        cp "$archive" "$dist/"
+        sources+=("$(basename "$archive")")
+    done
+fi
+
+(cd "$dist" && sha256sum "$(basename "$windows")" "$(basename "$linux")" "${sources[@]}" >"$program-$version-SHA256SUMS.txt")
 echo "== built"
 cat "$dist/$program-$version-SHA256SUMS.txt"

@@ -25,10 +25,12 @@ const fn f(number: u32) -> u32 {
 
 pub const STATS: usize = 0;
 pub const FULLSCREEN: usize = 1;
+pub const VSYNC: usize = 2;
 
 pub const HOTKEYS: &[Hotkey] = &[
     Hotkey { name: "stats", label: "Frame counter", default: f(10), to_game: false },
     Hotkey { name: "fullscreen", label: "Fullscreen", default: f(11), to_game: false },
+    Hotkey { name: "vsync", label: "VSync", default: f(7), to_game: false },
 ];
 
 /// The keys chosen, one per hotkey; empty until something is loaded or chosen.
@@ -181,6 +183,12 @@ pub fn display_name(key: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsync_has_its_own_key() {
+        assert_eq!((HOTKEYS[VSYNC].name, HOTKEYS[VSYNC].default), ("vsync", f(7)));
+        assert_eq!(HOTKEYS.iter().filter(|hotkey| hotkey.default == f(7)).count(), 1);
+    }
 
     #[test]
     fn names_read_back() {

@@ -7,11 +7,16 @@ use crate::sys;
 use lewton::inside_ogg::OggStreamReader;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DS_OK: u32 = 0;
 const MIX_RATE: f64 = 44_100.0;
 const MAX_MIX_SECONDS: f64 = 0.25;
+/// Frames of silence put ahead of the sound when the device has run dry (46 ms),
+/// so that late and uneven rounds don't leave it waiting.
+const CUSHION: usize = 2048;
+/// With this many frames waiting at the device, new sound is dropped.
+const MOST_QUEUED: usize = 4 * CUSHION;
 const FORMAT_F32: u32 = 0x8120;
 const PLAYBACK_DEVICE: u32 = 0xffff_ffff;
 const INIT_AUDIO: u32 = 0x10;
@@ -92,6 +97,8 @@ pub struct Audio {
     buffer_vtable: u32,
     stream: Pointer,
     put_data: Option<unsafe extern "C" fn(Pointer, *const c_void, c_int) -> bool>,
+    /// The bytes put and not yet taken by the device.
+    queued: Option<unsafe extern "C" fn(Pointer) -> c_int>,
     last_mix: Instant,
     music: Option<Music>,
     /// The loudest sample since the last `audio` script step, for headless checks.
@@ -193,6 +200,7 @@ impl Default for Audio {
             buffer_vtable: 0,
             stream: std::ptr::null_mut(),
             put_data: None,
+            queued: None,
             last_mix: Instant::now(),
             music: None,
             peak: 0.0,
@@ -240,6 +248,7 @@ fn open_stream(audio: &mut Audio) {
             resume(stream);
             audio.stream = stream;
             audio.put_data = Some(std::mem::transmute(find("SDL_PutAudioStreamData")));
+            audio.queued = Some(std::mem::transmute(find("SDL_GetAudioStreamQueued")));
         }
     }
 }
@@ -425,16 +434,43 @@ fn mix_music(music: &mut Music, volume: u32, mix: &mut [f32], peak: &mut f32) ->
     true
 }
 
+/// The whole frames due since sound was made up to `last`, and the time they
+/// reach. The rest of a frame is left for the next round: rounds come hundreds
+/// of times a second, and dropping it each time made too little sound, which the
+/// device filled with gaps. After a long stall only the last part is made.
+fn frames_due(last: Instant, now: Instant) -> (usize, Instant) {
+    let seconds = now.duration_since(last).as_secs_f64();
+    if seconds > MAX_MIX_SECONDS {
+        return ((MAX_MIX_SECONDS * MIX_RATE) as usize, now);
+    }
+    let frames = (seconds * MIX_RATE) as usize;
+    (frames, last + Duration::from_secs_f64(frames as f64 / MIX_RATE))
+}
+
+/// What goes to a device that has `queued` frames waiting, when `frames` are
+/// new: the frames of silence put ahead, and how many of the oldest new ones
+/// are left out. A dry device has already played silence where a long stall's
+/// sound belonged, so only the end of it follows: all of it would stay behind
+/// as delay.
+fn feed(queued: usize, frames: usize) -> (usize, usize) {
+    if queued == 0 {
+        (CUSHION, frames.saturating_sub(CUSHION))
+    } else if queued >= MOST_QUEUED {
+        (0, frames)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Mixes what time has passed, and sends it to the device if there is one.
 pub fn pump(cpu: &mut Cpu) {
     open_stream(&mut cpu.host.audio);
     let now = Instant::now();
-    let seconds = now.duration_since(cpu.host.audio.last_mix).as_secs_f64().min(MAX_MIX_SECONDS);
-    let frames = (seconds * MIX_RATE) as usize;
+    let (frames, reached) = frames_due(cpu.host.audio.last_mix, now);
     if frames == 0 {
         return;
     }
-    cpu.host.audio.last_mix = now;
+    cpu.host.audio.last_mix = reached;
     let mut mix = vec![0f32; frames * 2];
     let mut peak = 0f32;
     let keys: Vec<u32> = cpu.host.audio.buffers.iter().filter(|(_, b)| b.playing && b.data != 0).map(|(k, _)| *k).collect();
@@ -469,8 +505,17 @@ pub fn pump(cpu: &mut Cpu) {
             cpu.host.audio.recording = Some((path, wanted, samples));
         }
     }
-    if let Some(put) = cpu.host.audio.put_data {
-        unsafe { put(cpu.host.audio.stream, mix.as_ptr() as *const c_void, (mix.len() * 4) as c_int) };
+    if let (Some(put), Some(queued)) = (cpu.host.audio.put_data, cpu.host.audio.queued) {
+        let stream = cpu.host.audio.stream;
+        let send = |samples: &[f32]| unsafe { put(stream, samples.as_ptr() as *const c_void, (samples.len() * 4) as c_int) };
+        // Two samples of four bytes make a frame.
+        let (silence, left_out) = feed(unsafe { queued(stream) }.max(0) as usize / 8, frames);
+        if silence > 0 {
+            send(&vec![0f32; silence * 2]);
+        }
+        if left_out < frames {
+            send(&mix[left_out * 2..]);
+        }
     }
     // The game hears about finished MIDI buffers after the mix, when it can
     // queue them again.
@@ -515,6 +560,12 @@ fn start_track(cpu: &mut Cpu, track: u32, last_track: u32) {
         cpu.host.audio.music = sound.and_then(|sound| {
             use std::io::{Seek, SeekFrom};
             let mut file = std::fs::File::open(&sound.file).ok()?;
+            // A track kept in an Ogg file of its own (a repacked game's disc).
+            if sound.ogg {
+                let reader = OggStreamReader::new(file).ok()?;
+                let (channels, rate) = (reader.ident_hdr.audio_channels as usize, reader.ident_hdr.audio_sample_rate as f64);
+                return Some(Music { reader: Source::Ogg(reader), samples: VecDeque::new(), channels, rate, fraction: 0.0, track, last_track });
+            }
             file.seek(SeekFrom::Start(sound.offset)).ok()?;
             let reader = Source::Raw(std::io::BufReader::new(file), sound.bytes);
             Some(Music { reader, samples: VecDeque::new(), channels: 2, rate: MIX_RATE, fraction: 0.0, track, last_track })
@@ -709,7 +760,38 @@ pub fn find_mci(name: &str) -> Option<GuestFn> {
 
 #[cfg(test)]
 mod tests {
-    use super::music_gain;
+    use super::{feed, frames_due, music_gain, CUSHION, MAX_MIX_SECONDS, MIX_RATE, MOST_QUEUED};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn frequent_rounds_make_all_the_sound_that_is_due() {
+        let start = Instant::now();
+        let (mut last, mut made) = (start, 0);
+        // Ten seconds of rounds 1.23 ms apart, as the DOS program's come while it loads.
+        for round in 1..=8130u64 {
+            let (frames, reached) = frames_due(last, start + Duration::from_micros(round * 1230));
+            made += frames;
+            last = reached;
+        }
+        let due = (8130.0 * 0.00123 * MIX_RATE) as usize;
+        assert!(made <= due && due - made <= 1, "{made} of {due}");
+    }
+
+    #[test]
+    fn a_long_stall_makes_only_its_last_part() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(3);
+        assert_eq!(frames_due(start, now), ((MAX_MIX_SECONDS * MIX_RATE) as usize, now));
+    }
+
+    #[test]
+    fn a_dry_device_gets_a_reserve_and_a_full_one_no_more() {
+        assert_eq!(feed(0, 44), (CUSHION, 0));
+        assert_eq!(feed(1000, 44), (0, 0));
+        assert_eq!(feed(MOST_QUEUED, 44), (0, 44));
+        // After a stall, only the end of what is new follows the reserve.
+        assert_eq!(feed(0, 11_025), (CUSHION, 11_025 - CUSHION));
+    }
 
     #[test]
     fn mixer_volume_scales_music_in_proportion() {

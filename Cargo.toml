@@ -1,6 +1,6 @@
 [package]
 name = "extreme-assault-rust"
-version = "0.61.0-beta"
+version = "0.62.0-beta"
 edition = "2021"
 
 [dependencies]

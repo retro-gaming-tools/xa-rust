@@ -3,6 +3,12 @@
 //! `recomp <game> <file>=<sha256>...` checks that each file is the exact build
 //! this recompilation was made for, finds its code, translates it to Rust, and
 //! writes a crate to /generated, with the runtime beside it.
+//!
+//! A file given as `NAME|-=<sha256>` is one the player doesn't have (the
+//! repository's `regenerate.sh` checks the programs it can find). It is only
+//! named: its place in the order, its base and its crate's name stay as they
+//! are in the repository's `src/main.rs`, so the programs that are there come
+//! out the same as in a full run, and its own code isn't written.
 
 mod discover;
 mod lift;
@@ -116,6 +122,12 @@ fn write_crate(game: &str, info: &Info, modules: &[Module], programs: &[Program]
 
     let mut previous: Option<&str> = None;
     for (number, program) in programs.iter().enumerate() {
+        // A program the player doesn't have has no code here, but the next
+        // crate still depends on it.
+        if program.absent {
+            previous = Some(&program.slug);
+            continue;
+        }
         let folder = root.join("programs").join(&program.slug);
         std::fs::create_dir_all(folder.join("src/code"))?;
         let addresses: HashSet<u32> = program.modules.iter().flat_map(|&m| modules[m].functions.iter().copied()).collect();
@@ -137,6 +149,15 @@ fn write_crate(game: &str, info: &Info, modules: &[Module], programs: &[Program]
         write_if_changed(&folder.join("src/code/mod.rs"), &code)?;
         for (index, chunk) in program.chunks.iter().enumerate() {
             write_if_changed(&folder.join(format!("src/code/chunk_{index:03}.rs")), chunk)?;
+        }
+        // A translation with fewer files than the one before leaves the last
+        // ones behind: nothing uses them, and `regenerate.sh` would find them.
+        for entry in std::fs::read_dir(folder.join("src/code"))?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let number = name.strip_prefix("chunk_").and_then(|rest| rest.strip_suffix(".rs")).and_then(|digits| digits.parse::<usize>().ok());
+            if number.is_some_and(|number| number >= program.chunks.len()) {
+                std::fs::remove_file(entry.path())?;
+            }
         }
         let mut lib = String::from("//! Written by the recompiler: one program's translated code.\n#![allow(warnings)]\n\npub mod code;\npub mod mods;\n\nuse recomp_runtime::GuestFn;\n\npub static TABLE: &[(u32, GuestFn)] = &[\n");
         for function in program.modules.iter().flat_map(|&m| &modules[m].functions) {
@@ -319,9 +340,9 @@ This builds an image with pinned tools (Rust, MinGW, SDL3, appimagetool), then t
 
 ## Checking the code against your game
 
-    ./regenerate.sh /path/to/your/game
+    ./regenerate.sh /path/to/your/game [/another/folder ...]
 
-This builds the recompiler, runs it on your copy of the game with the settings in `recomp.json`, and compares the result with `src/` and the rest of this repository. No difference means the published code is exactly what the recompiler makes from the game.
+This builds the recompiler, runs it on your copy of the game with the settings in `recomp.json`, and compares the result with the rest of this repository. The game has a program for each of its versions, and you will have only some of them. The script finds each program by its SHA-256 in the folders you give it, subfolders included (the installed game, an unpacked disc, the files of a patch), checks every one it finds against its folder in `programs/`, and lists the others as not checked. No difference means the code of the programs you have is exactly what the recompiler makes from them.
 
 ## Checking a release
 
@@ -337,7 +358,7 @@ Each version has a tag `v<version>`, such as `v0.5-beta`.
 
     ./changes.sh 0.5-beta 0.6-beta > changes.diff
 
-This lists the changelog entries, the commits and the files that changed, then the diff of everything written by hand: the runtime, the mods, the recompiler and the build. The translated code in `src/code/` is only summarised, because a regeneration rewrites much of it. Add `--code` for its full diff.
+This lists the changelog entries, the commits and the files that changed, then the diff of everything written by hand: the runtime, the mods, the recompiler and the build. The translated code in `programs/` is only summarised, with a line for each program, because a regeneration rewrites much of it. Add `--code` for its full diff.
 
 ## Mods
 
@@ -476,6 +497,44 @@ struct Program {
     slug: String,
     modules: Vec<usize>,
     chunks: Vec<String>,
+    /// The player doesn't have the file (`NAME|-=SHA256`): nothing is written.
+    absent: bool,
+}
+
+/// The crate's name for a program file: `XA_3DFX.EXE@1.1` is `xa_3dfx_1_1`. A
+/// file named twice, as two versions of one program, tells them apart by its tag.
+fn program_slug(name: &str) -> String {
+    let (path, tag) = name.split_once('@').unwrap_or((name, ""));
+    let stem = path.rsplit('/').next().unwrap_or(path).split('.').next().unwrap_or(path).to_lowercase();
+    let stem = if tag.is_empty() { stem } else { format!("{stem}_{tag}") };
+    stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// A `loader::Module` line of the repository's `src/main.rs`.
+struct Published {
+    file: String,
+    sha256: String,
+    base: u32,
+    program: bool,
+}
+
+/// What `src/main.rs` says about each file, for the ones the player doesn't have.
+fn published_modules(text: &str) -> Vec<Published> {
+    fn field<'a>(line: &'a str, key: &str, end: char) -> Option<&'a str> {
+        let rest = &line[line.find(key)? + key.len()..];
+        Some(rest[..rest.find(end)?].trim_matches('"'))
+    }
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("loader::Module {"))
+        .filter_map(|line| {
+            Some(Published {
+                file: field(line, "file: ", ',')?.to_string(),
+                sha256: field(line, "sha256: ", ',')?.to_string(),
+                base: u32::from_str_radix(field(line, "base: 0x", ',')?, 16).ok()?,
+                program: field(line, "program: ", ',')? == "true",
+            })
+        })
+        .collect()
 }
 
 /// The mods the launcher offers, as Rust: file name, label, whether it starts
@@ -538,8 +597,12 @@ fn main() -> ExitCode {
             Some((name, path)) => (name.to_string(), path),
             None => (path.strip_prefix("/game/").unwrap_or(path).to_string(), path),
         };
+        if path == "-" {
+            files.push((name, expected.to_string(), None));
+            continue;
+        }
         match check_file(path, expected) {
-            Ok(file) => files.push((name, expected.to_string(), file)),
+            Ok(file) => files.push((name, expected.to_string(), Some(file))),
             Err(problem) => problems.push(format!("  {name} {problem}")),
         }
     }
@@ -558,13 +621,37 @@ fn main() -> ExitCode {
         }
     };
     // Callbacks from a timer came on another thread, which loops must make up for.
-    let timers = files.iter().filter_map(|(_, _, file)| pe::Image::parse(file)).any(|image| image.imports.iter().any(|import| import.name.as_deref() == Some("timeSetEvent")));
+    let timers = files.iter().filter_map(|(_, _, file)| pe::Image::parse(file.as_ref()?)).any(|image| image.imports.iter().any(|import| import.name.as_deref() == Some("timeSetEvent")));
     lift::POLLS.store(timers, std::sync::atomic::Ordering::Relaxed);
     let mut stats = lift::Stats::default();
     let mut modules = Vec::new();
     let mut programs: Vec<Program> = Vec::new();
     let mut dos_programs = 0;
+    let absent_files = files.iter().any(|(_, _, file)| file.is_none());
+    // Where the repository says each file is, for the ones the player lacks.
+    let published = if absent_files { published_modules(&std::fs::read_to_string("/src/src/main.rs").unwrap_or_default()) } else { Vec::new() };
     for (index, (name, sha256, file)) in files.iter().enumerate() {
+        let Some(file) = file else {
+            let Some(entry) = published.iter().find(|entry| entry.file == *name && entry.sha256 == *sha256) else {
+                eprintln!("{name} isn't in src/main.rs of this repository, so it can't be left out of the check");
+                return ExitCode::FAILURE;
+            };
+            // The base a present file would get: DOS programs count up from
+            // the first, whether or not they're here.
+            let base = if entry.program && (le::LOAD_BASE..FIRST_DLL_BASE).contains(&entry.base) {
+                dos_programs += 1;
+                le::LOAD_BASE + (dos_programs - 1) * DOS_SPACING
+            } else {
+                entry.base
+            };
+            if entry.program || programs.is_empty() {
+                programs.push(Program { slug: program_slug(name), modules: Vec::new(), chunks: Vec::new(), absent: true });
+            }
+            programs.last_mut().unwrap().modules.push(modules.len());
+            modules.push(Module { file: name.clone(), base, sha256: sha256.clone(), functions: Vec::new(), program: entry.program });
+            println!("{name}: not checked, there is no such file in the folders given");
+            continue;
+        };
         let Some(mut image) = pe::Image::parse_any(file) else {
             eprintln!("{name}: neither a 32-bit Windows program nor a DOS/4GW one");
             return ExitCode::FAILURE;
@@ -595,13 +682,7 @@ fn main() -> ExitCode {
         let functions: Vec<u32> = report.functions.iter().chain(&report.entries).copied().collect();
         // A program starts a crate of its own, and its DLLs go in with it.
         if !image.is_dll || programs.is_empty() {
-            // A file named twice, as two versions of one program, tells them
-            // apart by its tag: `XA_3DFX.EXE@1.1` is the crate `xa_3dfx_1_1`.
-            let (path, tag) = name.split_once('@').unwrap_or((name, ""));
-            let stem = path.rsplit('/').next().unwrap_or(path).split('.').next().unwrap_or(path).to_lowercase();
-            let stem = if tag.is_empty() { stem } else { format!("{stem}_{tag}") };
-            let slug: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            programs.push(Program { slug, modules: Vec::new(), chunks: Vec::new() });
+            programs.push(Program { slug: program_slug(name), modules: Vec::new(), chunks: Vec::new(), absent: false });
         }
         let program = programs.last_mut().unwrap();
         // Functions that share code are translated together, once (see
@@ -638,7 +719,8 @@ fn main() -> ExitCode {
     }
     let known: HashSet<u32> = modules.iter().flat_map(|m| m.functions.iter().copied()).collect();
     let unknown: Vec<String> = overrides.iter().filter(|a| !known.contains(a)).map(|a| format!("f_{a:08x}")).collect();
-    if !unknown.is_empty() {
+    // A mod may replace a function of a program that isn't here.
+    if !unknown.is_empty() && !absent_files {
         eprintln!("mods/ replaces {}, which no file has as a function", unknown.join(", "));
         return ExitCode::FAILURE;
     }
@@ -648,6 +730,9 @@ fn main() -> ExitCode {
 
     let missing: Vec<String> = stats.missing.iter().map(|(name, count)| format!("{name}: {count}")).collect();
     let _ = std::fs::write("/out/untranslated.txt", missing.join("\n"));
+    // For `regenerate.sh`: which programs were translated and which only named.
+    let list: String = programs.iter().map(|p| format!("{} {}\n", p.slug, if p.absent { "absent" } else { "present" })).collect();
+    let _ = std::fs::write("/out/programs.txt", list);
     if let Err(error) = write_crate(&game, &info, &modules, &programs, &mods) {
         eprintln!("Couldn't write the generated crate: {error}");
         return ExitCode::FAILURE;

@@ -452,6 +452,8 @@ pub fn advance(cpu: &mut Cpu) {
                 gamepad::set_button(cpu, button, true);
                 gamepad::set_button(cpu, button, false);
             }
+            // Presses one of the port's hotkeys, by its name in `host/hotkeys.rs`.
+            "hotkey" => crate::host::video::script_hotkey(cpu, value),
             "audio" => {
                 println!("sound peak {:.3}, music peak {:.3}", cpu.host.audio.peak, cpu.host.audio.peak_music);
                 cpu.host.audio.peak = 0.0;
