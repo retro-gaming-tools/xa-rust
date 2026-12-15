@@ -113,17 +113,63 @@ pub(crate) fn create_file(cpu: &mut Cpu, name: String, access: u32, disposition:
 pub(crate) fn read_file(cpu: &mut Cpu, handle: u32, at: u32, size: u32) -> u32 {
     cpu.touch(at, size);
     let target = cpu.bytes_mut(at, size) as *mut [u8];
-    cpu.host.files.get_mut(&handle).map_or(0, |open| {
-        let target = unsafe { &mut *target };
-        let mut total = 0;
-        while total < target.len() {
-            match open.file.read(&mut target[total..]) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => total += count,
+    let Some(open) = cpu.host.files.get_mut(&handle) else { return 0 };
+    let position = open.file.stream_position().unwrap_or(u64::MAX);
+    let target = unsafe { &mut *target };
+    let mut total = 0;
+    while total < target.len() {
+        match open.file.read(&mut target[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => total += count,
+        }
+    }
+    // For the log line of a refused allocation (`Cpu::refuse`).
+    cpu.note_file_step(crate::host::FileStep { seek: false, handle, position, asked: size, came: total as u32 });
+    total as u32
+}
+
+/// Why a write to a file stopped short: the disk is full, or another failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteFailure {
+    DiskFull,
+    Fault,
+}
+
+/// Writes guest memory to an open file: how many bytes went out, and why not all did.
+/// Until 2026-12-12 every write counted as done, so a full disk left a cut-off save
+/// that the game took for a good one (found in Drakan). The failure is logged.
+pub(crate) fn write_file(cpu: &mut Cpu, handle: u32, at: u32, size: u32) -> (u32, Option<WriteFailure>) {
+    let data = cpu.bytes(at, size).to_vec();
+    let Some(open) = cpu.host.files.get_mut(&handle) else {
+        // The console, for the C library's messages.
+        print!("{}", String::from_utf8_lossy(&data));
+        return (size, None);
+    };
+    let mut total = 0;
+    let mut failure = None;
+    while total < data.len() {
+        match open.file.write(&data[total..]) {
+            Ok(0) => {
+                failure = Some(WriteFailure::DiskFull);
+                break;
+            }
+            Ok(count) => total += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                // ENOSPC on Linux; ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL on Windows.
+                let full = if cfg!(unix) { [28, 28] } else { [39, 112] };
+                failure = Some(if error.raw_os_error().is_some_and(|code| full.contains(&code)) { WriteFailure::DiskFull } else { WriteFailure::Fault });
+                break;
             }
         }
-        total as u32
-    })
+    }
+    if let Some(why) = failure {
+        let line = format!("write: {}: only {total} of {size} bytes written ({})", open.path.display(), if why == WriteFailure::DiskFull { "the disk is full" } else { "write error" });
+        // Also on stderr: a run with no log file (the checks' zones) still shows it.
+        eprintln!("{line}");
+        crate::runlog::line(&line);
+    }
+    (total as u32, failure)
 }
 
 /// Fills a WIN32_FIND_DATAA.
@@ -409,6 +455,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "HeapAlloc" 3 |cpu| {
             let (flags, size) = (cpu.arg(1), cpu.arg(2));
             let block = cpu.allocate(size);
+            if block == 0 { return 0; }
             if flags & HEAP_ZERO_MEMORY != 0 { cpu.fill(block, size, 0); }
             block
         }
@@ -417,6 +464,8 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "HeapReAlloc" 4 |cpu| {
             let (flags, old, size) = (cpu.arg(1), cpu.arg(2), cpu.arg(3));
             let block = cpu.allocate(size);
+            // As on Windows, a failed reallocation leaves the old block as it was.
+            if block == 0 { return 0; }
             let kept = cpu.block_size(old).min(size);
             if flags & HEAP_ZERO_MEMORY != 0 { cpu.fill(block, size, 0); }
             unsafe { std::ptr::copy(cpu.memory.add(old as usize), cpu.memory.add(block as usize), kept as usize) };
@@ -434,7 +483,14 @@ pub fn find(name: &str) -> Option<GuestFn> {
             }
         }
         "VirtualFree" 3 |_cpu| { 1 }
-        "GlobalAlloc" 2 |cpu| { let size = cpu.arg(1); let block = cpu.allocate(size); cpu.fill(block, size, 0); block }
+        "GlobalAlloc" 2 |cpu| {
+            let size = cpu.arg(1);
+            let block = cpu.allocate(size);
+            // Zeroing a refused request filled gigabytes past guest memory (Drakan's crash
+            // while loading).
+            if block != 0 { cpu.fill(block, size, 0); }
+            block
+        }
         "GlobalFree" 1 |cpu| { let block = cpu.arg(0); cpu.release(block); 0 }
 
         "TlsAlloc" 0 |cpu| { cpu.host.tls.push(0); cpu.host.tls.len() as u32 - 1 }
@@ -565,15 +621,18 @@ pub fn find(name: &str) -> Option<GuestFn> {
             1
         }
         "WriteFile" 5 |cpu| {
+            const ERROR_WRITE_FAULT: u32 = 29;
+            const ERROR_DISK_FULL: u32 = 112;
             let (handle, at, size, done) = (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3));
-            let data = cpu.bytes(at, size).to_vec();
-            if let Some(open) = cpu.host.files.get_mut(&handle) {
-                let _ = open.file.write_all(&data);
-            } else {
-                print!("{}", String::from_utf8_lossy(&data));
+            let (count, failure) = write_file(cpu, handle, at, size);
+            if done != 0 { cpu.w32(done, count); }
+            match failure {
+                None => 1,
+                Some(why) => {
+                    cpu.host.last_error = if why == WriteFailure::DiskFull { ERROR_DISK_FULL } else { ERROR_WRITE_FAULT };
+                    0
+                }
             }
-            if done != 0 { cpu.w32(done, size); }
-            1
         }
         "SetFilePointer" 4 |cpu| {
             let (handle, distance, method) = (cpu.arg(0), cpu.arg(1) as i32 as i64, cpu.arg(3));
@@ -582,7 +641,11 @@ pub fn find(name: &str) -> Option<GuestFn> {
                 1 => SeekFrom::Current(distance),
                 _ => SeekFrom::End(distance),
             };
-            cpu.host.files.get_mut(&handle).and_then(|open| open.file.seek(target).ok()).map_or(INVALID, |at| at as u32)
+            let reached = cpu.host.files.get_mut(&handle).and_then(|open| open.file.seek(target).ok());
+            if let Some(position) = reached {
+                cpu.note_file_step(crate::host::FileStep { seek: true, handle, position, asked: 0, came: 0 });
+            }
+            reached.map_or(INVALID, |at| at as u32)
         }
         "GetFileSize" 2 |cpu| {
             let (handle, high) = (cpu.arg(0), cpu.arg(1));
@@ -671,6 +734,8 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "GlobalReAlloc" 3 |cpu| {
             let (old, size) = (cpu.arg(0), cpu.arg(1));
             let block = cpu.allocate(size);
+            // As on Windows, a failed reallocation leaves the old block as it was.
+            if block == 0 { return 0; }
             cpu.fill(block, size, 0);
             if old != 0 {
                 let kept = cpu.block_size(old).min(size);
@@ -732,5 +797,55 @@ pub fn find(name: &str) -> Option<GuestFn> {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(cpu: &mut Cpu, file: std::fs::File, path: &Path) -> u32 {
+        let handle = cpu.host.handle();
+        cpu.host.files.insert(handle, OpenFile { file: FileData::Disk(file), path: path.to_path_buf() });
+        handle
+    }
+
+    #[test]
+    fn a_write_is_counted_and_lands_in_the_file() {
+        let mut cpu = crate::cpu::test_cpu();
+        let path = std::env::temp_dir().join(format!("recomp-write-{}.sav", std::process::id()));
+        let handle = open(&mut cpu, std::fs::File::create(&path).unwrap(), &path);
+        cpu.bytes_mut(0x10_0000, 4).copy_from_slice(b"save");
+        assert_eq!(write_file(&mut cpu, handle, 0x10_0000, 4), (4, None));
+        cpu.host.files.remove(&handle);
+        assert_eq!(std::fs::read(&path).unwrap(), b"save");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A full disk stops the write short and says so, so the game can tell a cut-off save
+    /// (DOS: fewer bytes than asked; Windows: WriteFile fails with ERROR_DISK_FULL).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_fails_the_write_and_says_so() {
+        let mut cpu = crate::cpu::test_cpu();
+        let path = Path::new("/dev/full");
+        let handle = open(&mut cpu, std::fs::OpenOptions::new().write(true).open(path).unwrap(), path);
+        let (count, failure) = write_file(&mut cpu, handle, 0x10_0000, 4096);
+        assert_eq!(failure, Some(WriteFailure::DiskFull));
+        assert!(count < 4096);
+    }
+
+    /// Reads are noted for the log line of a refused allocation.
+    #[test]
+    fn a_read_is_noted_with_its_place() {
+        let mut cpu = crate::cpu::test_cpu();
+        let path = std::env::temp_dir().join(format!("recomp-read-{}.dat", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let handle = open(&mut cpu, std::fs::File::open(&path).unwrap(), &path);
+        cpu.host.files.get_mut(&handle).unwrap().file.seek(SeekFrom::Start(4)).unwrap();
+        assert_eq!(read_file(&mut cpu, handle, 0x10_0000, 100), 6);
+        let step = *cpu.host.file_trail.back().unwrap();
+        assert_eq!((step.seek, step.position, step.asked, step.came), (false, 4, 100, 6));
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -93,6 +93,8 @@ struct Music {
 
 pub struct Audio {
     buffers: HashMap<u32, Buffer>,
+    /// Buffers freed since the start, for the heap log line.
+    freed: u64,
     device_vtable: u32,
     buffer_vtable: u32,
     stream: Pointer,
@@ -192,10 +194,40 @@ pub fn record(cpu: &mut Cpu, path: String, seconds: f64) {
     cpu.host.audio.recording = Some((path, (seconds * MIX_RATE) as usize, Vec::new()));
 }
 
+impl Audio {
+    /// For the heap log line: the sound buffers and the guest memory of their samples.
+    /// (The DOS program's voices count too; their samples are in its own memory.)
+    pub fn held(&self) -> String {
+        let bytes: u64 = self.buffers.values().filter(|b| b.data != 0).map(|b| b.size as u64).sum();
+        format!("{} sound buffers ({} MiB; {} freed so far)", self.buffers.len(), bytes >> 20, self.freed)
+    }
+}
+
+/// One reference fewer; at none the buffer stops and its samples and object are
+/// freed, as DirectSound frees them. Until 2026-12-11 the buffer only left the
+/// table and its samples stayed on the game's heap (Drakan's copy: 241 buffers,
+/// 13 MiB, after some level loads). A buffer already gone has nothing to free.
+fn release_buffer(cpu: &mut Cpu, this: u32) -> u32 {
+    let audio = &mut cpu.host.audio;
+    let Some(buffer) = audio.buffers.get_mut(&this) else { return 0 };
+    buffer.references = buffer.references.saturating_sub(1);
+    let left = buffer.references;
+    if left == 0 {
+        let removed = audio.buffers.remove(&this).unwrap();
+        audio.freed += 1;
+        if removed.data != 0 {
+            cpu.release(removed.data);
+        }
+        cpu.release(this);
+    }
+    left
+}
+
 impl Default for Audio {
     fn default() -> Audio {
         Audio {
             buffers: HashMap::new(),
+            freed: 0,
             device_vtable: 0,
             buffer_vtable: 0,
             stream: std::ptr::null_mut(),
@@ -314,16 +346,7 @@ fn build_tables(cpu: &mut Cpu) {
             buffer.references += 1;
             buffer.references
         }),
-        method!(0x08, 1, |cpu| {
-            let this = cpu.arg(0);
-            let buffer = buffer_mut(cpu, this);
-            buffer.references = buffer.references.saturating_sub(1);
-            let left = buffer.references;
-            if left == 0 {
-                cpu.host.audio.buffers.remove(&this);
-            }
-            left
-        }),
+        method!(0x08, 1, |cpu| { let this = cpu.arg(0); release_buffer(cpu, this) }),
     ];
     buffer.extend([
         method!(0x10, 3, |cpu| {
@@ -762,6 +785,21 @@ pub fn find_mci(name: &str) -> Option<GuestFn> {
 mod tests {
     use super::{feed, frames_due, music_gain, CUSHION, MAX_MIX_SECONDS, MIX_RATE, MOST_QUEUED};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_buffer_and_its_samples_are_freed_at_its_last_release() {
+        let mut cpu = crate::cpu::test_cpu();
+        let (buffer, data) = (cpu.allocate(8), cpu.allocate(100));
+        cpu.host.audio.buffers.insert(buffer, super::Buffer { data, size: 100, references: 2, ..super::Buffer::default() });
+        assert_eq!(super::release_buffer(&mut cpu, buffer), 1);
+        assert!(!cpu.host.quarantine.contains(&data));
+        assert_eq!(super::release_buffer(&mut cpu, buffer), 0);
+        assert!(cpu.host.audio.buffers.is_empty());
+        assert!(cpu.host.quarantine.contains(&data) && cpu.host.quarantine.contains(&buffer));
+        // A late Release finds nothing and frees nothing twice.
+        assert_eq!(super::release_buffer(&mut cpu, buffer), 0);
+        assert_eq!(cpu.host.audio.freed, 1);
+    }
 
     #[test]
     fn frequent_rounds_make_all_the_sound_that_is_due() {

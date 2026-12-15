@@ -23,14 +23,19 @@ const fn f(number: u32) -> u32 {
     KEY_F1 + number - 1
 }
 
-pub const STATS: usize = 0;
-pub const FULLSCREEN: usize = 1;
-pub const VSYNC: usize = 2;
+pub const ANTI_ALIASING: usize = 0;
+pub const VSYNC: usize = 1;
+pub const STATS: usize = 2;
+pub const FULLSCREEN: usize = 3;
 
+// In the order of their default keys, which is the order of the launcher's rows (user,
+// 2026-12-11: "order the rows in hotkeys by key"; `hotkeys_are_listed_in_key_order`).
 pub const HOTKEYS: &[Hotkey] = &[
+    // F6 as in Drakan, which had it first (2026-12-11).
+    Hotkey { name: "anti_aliasing", label: "Anti-aliasing", default: f(6), to_game: false },
+    Hotkey { name: "vsync", label: "VSync", default: f(7), to_game: false },
     Hotkey { name: "stats", label: "Frame counter", default: f(10), to_game: false },
     Hotkey { name: "fullscreen", label: "Fullscreen", default: f(11), to_game: false },
-    Hotkey { name: "vsync", label: "VSync", default: f(7), to_game: false },
 ];
 
 /// The keys chosen, one per hotkey; empty until something is loaded or chosen.
@@ -188,6 +193,19 @@ mod tests {
     fn vsync_has_its_own_key() {
         assert_eq!((HOTKEYS[VSYNC].name, HOTKEYS[VSYNC].default), ("vsync", f(7)));
         assert_eq!(HOTKEYS.iter().filter(|hotkey| hotkey.default == f(7)).count(), 1);
+    }
+
+    #[test]
+    fn anti_aliasing_has_its_own_key() {
+        assert_eq!((HOTKEYS[ANTI_ALIASING].name, HOTKEYS[ANTI_ALIASING].default), ("anti_aliasing", f(6)));
+        assert_eq!(HOTKEYS.iter().filter(|hotkey| hotkey.default == f(6)).count(), 1);
+    }
+
+    #[test]
+    fn hotkeys_are_listed_in_key_order() {
+        // The launcher's rows follow the table (user, 2026-12-11).
+        let keys: Vec<u32> = HOTKEYS.iter().map(|hotkey| hotkey.default).collect();
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
     }
 
     #[test]

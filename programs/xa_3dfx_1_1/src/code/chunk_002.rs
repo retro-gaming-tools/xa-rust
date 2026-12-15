@@ -11992,10 +11992,10 @@ fn r_020910e8(cpu: &mut Cpu, start: u32) {
   { let v = cpu.edi; cpu.push(v); }
   { let v: u32 = cpu.ecx; cpu.eax = v; }
   { let v: u32 = cpu.shr32(cpu.ecx, 2u32); cpu.ecx = v; }
-  { cpu.movs(4, false); }
+  { cpu.movs(4, true); }
   { let v: u8 = (cpu.eax as u8); cpu.ecx = (cpu.ecx & 0xffffff00) | v as u32; }
   { let v: u8 = (cpu.ecx as u8) & 0x3u8; cpu.ecx = (cpu.ecx & 0xffffff00) | v as u32; }
-  { cpu.movs(1, false); }
+  { cpu.movs(1, true); }
   { let v: u32 = cpu.pop(); cpu.edi = v; }
   { let v: u8 = ((cpu.eax >> 8) as u8) ^ ((cpu.eax >> 8) as u8); cpu.eax = (cpu.eax & 0xffff00ff) | ((v as u32) << 8); }
   { let v: u32 = cpu.r32(0x1ecu32.wrapping_add(cpu.esp)); cpu.ecx = v; }

@@ -12,17 +12,58 @@
 
 use super::glide_gl::Gpu;
 use super::glide_raster::{self as raster, Batch, Combine, Managed, Screen, State, Vertex};
+use super::aspect;
+use super::wide_hud::{self, Side};
 use crate::cpu::{Cpu, GuestFn};
 use std::sync::Mutex;
 
 use super::{GAME_HEIGHT as HEIGHT, GAME_WIDTH as WIDTH};
 /// Marks 2D pixels the game didn't write, so 3D shows through them.
 const UNWRITTEN: u16 = 0xf81f;
-const DEFAULT_SCALE: usize = 3;
+/// The blending of a 2D pass that darkens what is under it (source times
+/// zero, plus the 3D times its own factor): the radar's dark disc, and a
+/// darkened box over the top left (lfb trace of zone wide-briefing).
+const DARKEN_BLEND: [u32; 2] = [0, 15];
+/// The HUD's corner panels and the bar's ends out at the edges of a wider
+/// picture (`wide_hud`). Off (user, 2026-12-13: "merge the old hud"): on the
+/// graphics card at 1920x1080 it flickered with green lines and the bar's
+/// new stretch showed joins; the work goes on in branch `wide-hud`
+/// (`docs/widescreen.md`, step 5a).
+const HUD_TO_EDGES: bool = false;
 const TEXTURE_MEMORY: u32 = 4 << 20;
 
 pub struct Glide {
+    /// The processor's whole scale of the game's pixels. The graphics card
+    /// draws at any height instead (`unit`).
     pub scale: usize,
+    /// Buffer pixels to a game pixel, down and across the game's 2D: the 3D
+    /// height over 480, such as 2.25 for 1080 (user, 2026-12-12: the standard
+    /// 720p, 1080p, 1440p). The processor's is `scale`.
+    pub unit: f32,
+    /// The canvas's width in game pixels (`host::aspect`): 640, or wider for
+    /// a wider picture, whose middle 640 columns hold the game's 2D.
+    pub canvas: usize,
+    /// Where those columns start, in buffer pixels: 320 for 2560x1440 at 16:9.
+    pub margin: usize,
+    /// True once this frame's 2D covered all 640x480, as a menu's does: the
+    /// margins are cleared at the swap then (see `buffer_swap`).
+    covered: bool,
+    /// True once this frame's 2D framed the screen: it wrote the first and
+    /// last columns on nearly every row, as a briefing's frame does over its
+    /// 3D (user, 2026-12-12: briefings stay 4:3). The margins are cleared at
+    /// the swap then, 3D or not: the middle 640 columns of the wide view are
+    /// the 4:3 picture. A mission's HUD leaves those columns alone.
+    framed: bool,
+    /// Whether the last frame was framed: a frame's first 2D can come before
+    /// the pass that frames it.
+    framed_before: bool,
+    /// Whether the frame in front has black sides, a menu or a briefing
+    /// (`front_is_middle_only`).
+    front_middle_only: bool,
+    /// Whether the log said so once.
+    told_framed: bool,
+    /// Whether the log said once that the HUD went to the edges.
+    told_hud: bool,
     pub width: usize,
     pub height: usize,
     /// The graphics card's renderer. With it, the buffers below stay empty.
@@ -132,28 +173,57 @@ impl Pipeline {
 
 impl Glide {
     fn new(cpu: &mut Cpu) -> Glide {
-        // The loader sets this from the launcher, `--scale=N`, or the player's own.
-        let scale = std::env::var("RECOMP_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SCALE).clamp(1, 6);
-        let (width, height) = (WIDTH * scale, HEIGHT * scale);
+        // The loader sets the height from the launcher or `--height=`; a run
+        // without the loader may give the earlier `RECOMP_SCALE`, 480 times it.
+        let env = |name: &str| std::env::var(name).ok().and_then(|value| value.parse::<usize>().ok());
+        // 0 (none chosen) is the display's height; any other the nearest the shape offers.
+        let wanted = env("RECOMP_HEIGHT").or(env("RECOMP_SCALE").map(|scale| scale * HEIGHT)).unwrap_or(super::aspect::DISPLAY_HEIGHT);
+        let canvas = super::aspect::canvas_width();
+        let fitted = super::aspect::fit_height(super::aspect::chosen(), super::aspect::display(), wanted);
+        // On the card, the picture's own standard size: 2560x1440 at 16:9.
+        let card = (super::aspect::pixel_width(fitted, super::aspect::canvas_shape()), fitted);
         let lfb = cpu.allocate((LFB_STRIDE * HEIGHT * 2) as u32);
         let aux_lfb = cpu.allocate((LFB_STRIDE * HEIGHT * 2) as u32);
         // The farthest depth everywhere, 0xffff in each pixel.
         cpu.fill(aux_lfb, (LFB_STRIDE * HEIGHT * 2) as u32, 0xff);
         let mut state = State::default();
-        state.clip = [0, 0, WIDTH as i32, HEIGHT as i32];
+        state.clip = [0, 0, canvas as i32, HEIGHT as i32];
         // The window has OpenGL unless `--drawing=processor` asked for none or the
         // machine has none. If the card can't be set up, the processor draws.
-        let gpu = cpu.host.video.as_ref().and_then(|video| video.gl()).and_then(|gl| match Gpu::new(gl, scale) {
+        let gpu = cpu.host.video.as_ref().and_then(|video| video.gl()).and_then(|gl| match Gpu::new(gl, card, canvas) {
             Ok(gpu) => Some(gpu),
             Err(problem) => {
                 println!("Glide is drawn by the processor: {problem}");
                 None
             }
         });
+        // The processor repeats each game pixel a whole number of times: the
+        // next whole scale up (1080 is drawn at 1440 there).
+        let scale = fitted.div_ceil(HEIGHT);
+        let (width, height, unit) = match gpu {
+            Some(_) => (card.0, card.1, card.1 as f32 / HEIGHT as f32),
+            None => (canvas * scale, HEIGHT * scale, scale as f32),
+        };
+        let margin = (width - (WIDTH as f32 * unit).round() as usize) / 2;
         println!("Glide at {width}x{height}, drawn by the {}", if gpu.is_some() { "graphics card" } else { "processor" });
+        if gpu.is_none() && height != fitted {
+            println!("the processor draws whole multiples of 640x480: {height} high, not the {fitted} asked for");
+        }
+        if canvas != WIDTH {
+            println!("Glide canvas {canvas}x{HEIGHT} game pixels: the game's 640 columns from x {margin} of {width}");
+        }
         let pixels = if gpu.is_some() { 0 } else { width * height };
         Glide {
             scale,
+            unit,
+            canvas,
+            margin,
+            covered: false,
+            framed: false,
+            framed_before: false,
+            front_middle_only: false,
+            told_framed: false,
+            told_hud: false,
             width,
             height,
             gpu,
@@ -198,7 +268,7 @@ impl Glide {
             );
             *tally.entry(key).or_insert(0) += 1;
         }
-        let vertices = if self.state.blend == [4, 0] && self.state.depth_mode != 0 { widen(vertices, WIDEN / self.scale as f32) } else { vertices };
+        let vertices = if self.state.blend == [4, 0] && self.state.depth_mode != 0 { widen(vertices, WIDEN / self.unit) } else { vertices };
         self.batch.push(&self.state, vertices);
     }
 
@@ -361,8 +431,16 @@ fn palette_download(cpu: &mut Cpu) -> u32 {
 fn clip_window(cpu: &mut Cpu) -> u32 {
     let clip = [0, 1, 2, 3].map(|index| cpu.arg(index) as i32);
     let Some(glide) = cpu.host.glide.as_mut() else { return 0 };
-    glide.state.clip = [clip[0].max(0), clip[1].max(0), clip[2].clamp(0, WIDTH as i32), clip[3].clamp(0, HEIGHT as i32)];
+    glide.state.clip = wide_clip(clip, glide.canvas as i32);
     0
+}
+
+/// A clip window the game sets, on a canvas `canvas` wide. The game knows a
+/// 640-wide screen: a right edge there or beyond means the canvas's (1.23
+/// sets the view's own size and then a literal `0, 0, 640, 480` each frame).
+fn wide_clip(clip: [i32; 4], canvas: i32) -> [i32; 4] {
+    let right = if clip[2] >= WIDTH as i32 { canvas } else { clip[2] };
+    [clip[0].max(0), clip[1].max(0), right.clamp(0, canvas), clip[3].clamp(0, HEIGHT as i32)]
 }
 
 /// The older one-argument way of choosing a colour combine.
@@ -418,11 +496,12 @@ const POINTER_REACH: [i32; 4] = [16, 16, 32, 48];
 impl Glide {
     /// The pointer's area in buffer pixels: x, y, width, height.
     fn pointer_area(&self, pointer: (u32, u32)) -> (usize, usize, usize, usize) {
-        let (scale, x, y) = (self.scale as i32, pointer.0 as i32, pointer.1 as i32);
-        let left = (x - POINTER_REACH[0]).max(0) * scale;
-        let top = (y - POINTER_REACH[1]).max(0) * scale;
-        let right = ((x + POINTER_REACH[2]) * scale).min(self.width as i32);
-        let bottom = ((y + POINTER_REACH[3]) * scale).min(self.height as i32);
+        let (unit, x, y) = (self.unit, pointer.0 as f32, pointer.1 as f32);
+        let across = |game: f32| self.margin as f32 + game * unit;
+        let left = across((x - POINTER_REACH[0] as f32).max(0.0)) as i32;
+        let top = ((y - POINTER_REACH[1] as f32).max(0.0) * unit) as i32;
+        let right = (across(x + POINTER_REACH[2] as f32).ceil() as i32).min(self.width as i32);
+        let bottom = (((y + POINTER_REACH[3] as f32) * unit).ceil() as i32).min(self.height as i32);
         (left as usize, top as usize, (right - left).max(0) as usize, (bottom - top).max(0) as usize)
     }
 
@@ -476,6 +555,20 @@ impl Glide {
         let back = self.back;
         if let Some(scene) = &self.scene {
             self.buffers[back].copy_from_slice(scene);
+        }
+    }
+
+    /// Blackens the back buffer left and right of the game's 640 columns.
+    fn clear_margins(&mut self) {
+        let back = self.back;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear_margins(back);
+            return;
+        }
+        let (left, right) = (self.margin, self.margin + WIDTH * self.scale);
+        for line in self.buffers[back].chunks_mut(self.width) {
+            line[..left].fill(0);
+            line[right..].fill(0);
         }
     }
 
@@ -555,9 +648,10 @@ fn lfb_lock(cpu: &mut Cpu) -> u32 {
     } else if let Some(gpu) = glide.gpu.as_mut() {
         gpu.read_flat(locked, pixels);
     } else {
+        // The game's columns, in the middle of a wider canvas.
         let source = &glide.buffers[locked];
         for (y, row) in pixels.chunks_mut(WIDTH).enumerate() {
-            let line = &source[y * glide.scale * glide.width..];
+            let line = &source[y * glide.scale * glide.width + glide.margin..];
             for (x, pixel) in row.iter_mut().enumerate() {
                 *pixel = reduce(line[x * glide.scale]);
             }
@@ -767,12 +861,27 @@ fn commit_lfb(cpu: &mut Cpu, target: u32, whole: bool) {
     cpu.host.glide = Some(glide);
 }
 
+/// Whether 640x480 pixels of 2D (the marker for nothing written) frame the
+/// screen: the first and the last column written on at least 9 rows in 10.
+fn frames_the_screen(pixels: &[u16]) -> bool {
+    let edges = pixels.chunks(WIDTH).filter(|row| row[0] != UNWRITTEN && row[WIDTH - 1] != UNWRITTEN).count();
+    edges * 10 >= HEIGHT * 9
+}
+
 /// Draws 640x480 pixels of 2D, where the marker means nothing was written,
 /// into a buffer, copied or blended.
 fn draw_flat(cpu: &Cpu, glide: &mut Glide, target: u32, locked: usize, pixels: &[u16], blend: [u32; 2]) {
-    let (scale, width) = (glide.scale, glide.width);
     if blend == [4, 0] {
-        glide.copied.0 += pixels.iter().filter(|&&pixel| pixel != UNWRITTEN).count() as u64;
+        let copied = pixels.iter().filter(|&&pixel| pixel != UNWRITTEN).count();
+        glide.copied.0 += copied as u64;
+        glide.covered |= copied == WIDTH * HEIGHT;
+    }
+    if glide.margin > 0 && !glide.framed && frames_the_screen(pixels) {
+        glide.framed = true;
+        if !glide.told_framed {
+            glide.told_framed = true;
+            println!("widescreen: a 2D frame over the whole screen (a briefing's): black beside it");
+        }
     }
     if cpu.trace_filter.as_deref() == Some("lfb") {
         let written: Vec<usize> = (0..pixels.len()).filter(|&at| pixels[at] != UNWRITTEN).collect();
@@ -781,10 +890,55 @@ fn draw_flat(cpu: &Cpu, glide: &mut Glide, target: u32, locked: usize, pixels: &
         let (top, bottom) = (ys.clone().min().unwrap_or(0), ys.max().unwrap_or(0));
         println!("lfb unlock buffer {target}: {} pixels written, x {left}-{right}, y {top}-{bottom}, blend {blend:?}", written.len());
     }
-    if let Some(gpu) = glide.gpu.as_mut() {
-        gpu.write_flat(locked, pixels, blend);
+    if glide.hud_to_edges() {
+        let gap = aspect::margin_of(glide.canvas);
+        if blend == DARKEN_BLEND {
+            // Split, a darkened box would show its seam twice over; it moves
+            // only when the whole of it belongs to one corner.
+            let side = wide_hud::one_side(pixels, UNWRITTEN).unwrap_or(Side::Middle);
+            draw_flat_at(glide, locked, pixels, blend, side);
+            return;
+        }
+        if let Some(sides) = wide_hud::split(pixels, UNWRITTEN, gap) {
+            if !glide.told_hud {
+                glide.told_hud = true;
+                println!("widescreen: the HUD's corner panels and the bar's ends go {gap} game pixels out, to the edges");
+            }
+            for (side, flat) in [Side::Left, Side::Middle, Side::Right].into_iter().zip(&sides) {
+                draw_flat_at(glide, locked, flat, blend, side);
+            }
+            return;
+        }
+    }
+    draw_flat_at(glide, locked, pixels, blend, Side::Middle);
+}
+
+impl Glide {
+    /// Whether this frame's 2D is a mission's HUD over its 3D, to be spread
+    /// to the edges of a wider picture (`wide_hud`): 3D drawn, and no 2D
+    /// framing the screen (a briefing's, or a cockpit's frame drawn around
+    /// all of it) this frame or the last.
+    fn hud_to_edges(&self) -> bool {
+        HUD_TO_EDGES && self.margin > 0 && self.drew_3d && !self.framed && !self.framed_before && !self.covered
+    }
+}
+
+/// Draws 640x480 pixels of 2D into a buffer, in the game's columns in the
+/// middle of the canvas, or shifted by the margin to one side (`wide_hud`).
+fn draw_flat_at(glide: &mut Glide, locked: usize, pixels: &[u16], blend: [u32; 2], side: Side) {
+    if !pixels.iter().any(|&pixel| pixel != UNWRITTEN) {
         return;
     }
+    if let Some(gpu) = glide.gpu.as_mut() {
+        gpu.write_flat(locked, pixels, blend, side);
+        return;
+    }
+    let (scale, width) = (glide.scale, glide.width);
+    let offset = match side {
+        Side::Left => 0,
+        Side::Middle => glide.margin,
+        Side::Right => 2 * glide.margin,
+    };
     // Each game row covers `scale` rows of the buffer. Runs of written pixels
     // are widened once, then copied to each of those rows, and the rows are
     // shared out among the threads, since this runs at the full resolution.
@@ -812,7 +966,7 @@ fn draw_flat(cpu: &Cpu, glide: &mut Glide, target: u32, locked: usize, pixels: &
                         wide.extend(std::iter::repeat_n(colour, scale));
                     }
                     for line in lines.chunks_mut(width) {
-                        let target = &mut line[start * scale..x * scale];
+                        let target = &mut line[offset + start * scale..offset + x * scale];
                         if blend == [4, 0] {
                             target.copy_from_slice(&wide);
                         } else {
@@ -893,6 +1047,22 @@ fn buffer_swap(cpu: &mut Cpu) -> u32 {
                 println!("frame {} {count} triangles: {mode}", glide.frames);
             }
         }
+        // A screen of 2D alone, such as a menu, on a wider canvas: black beside
+        // it, not the last mission frame's 3D, which it started from.
+        // So is a screen framed in 2D, such as a briefing, over its 3D.
+        let middle_only = glide.margin > 0 && (glide.covered && !glide.drew_3d || glide.framed);
+        if middle_only {
+            glide.clear_margins();
+        }
+        // The window shows such a frame's 640 columns at its full height.
+        glide.front_middle_only = middle_only;
+        glide.covered = false;
+        glide.framed_before = glide.framed;
+        glide.framed = false;
+        // The finished picture, with its anti-aliasing, is what the window shows.
+        if let Some(gpu) = glide.gpu.as_mut() {
+            gpu.resolve(glide.back);
+        }
         glide.back = 1 - glide.back;
         if glide.drew_3d {
             glide.scene = None;
@@ -922,8 +1092,11 @@ fn buffer_swap(cpu: &mut Cpu) -> u32 {
 
 fn window_open(cpu: &mut Cpu) -> u32 {
     let glide = Glide::new(cpu);
-    if let Some(video) = cpu.host.video.as_mut().filter(|video| video.gl().is_none()) {
-        video.use_glide_size(glide.width, glide.height);
+    if let Some(video) = cpu.host.video.as_mut() {
+        if video.gl().is_none() {
+            video.use_glide_size(glide.width, glide.height);
+        }
+        video.use_canvas(glide.canvas, (glide.width, glide.height), glide.margin);
     }
     cpu.host.glide = Some(glide);
     1
@@ -941,11 +1114,34 @@ pub fn copied_last_frame(cpu: &Cpu) -> u64 {
     cpu.host.glide.as_ref().map_or(0, |glide| glide.copied.1)
 }
 
+/// The anti-aliasing hotkey: the next level (off, 2x, 4x, 8x, as far as the card goes). Returns
+/// the level now and the most the card offers, or `None` when the card doesn't draw Glide.
+pub fn step_msaa(cpu: &mut Cpu) -> Option<(i32, i32)> {
+    let glide = cpu.host.glide.as_mut()?;
+    glide.gpu.as_ref()?;
+    let most = recomp_msaa::card().map_or(1, |card| card.most());
+    glide.flush();
+    let gpu = glide.gpu.as_mut()?;
+    let wanted = recomp_msaa::next(gpu.samples, most);
+    if wanted != gpu.samples {
+        gpu.set_samples(wanted);
+        eprintln!("anti-aliasing {wanted}x (changed in the game, the card offers {most}x)");
+    }
+    Some((gpu.samples, most))
+}
+
 /// The picture most recently swapped to the front, as 0xRRGGBB values, when
 /// the processor draws.
 pub fn front(cpu: &Cpu) -> Option<(usize, usize, &[u32])> {
     let glide = cpu.host.glide.as_ref().filter(|glide| glide.gpu.is_none())?;
     Some((glide.width, glide.height, &glide.buffers[1 - glide.back]))
+}
+
+/// Whether the picture in front has black sides on a wider canvas: a menu
+/// (all 2D, no 3D) or a briefing (framed in 2D). The window then shows its
+/// game columns at the window's full height, as FAKK 2 does its menus.
+pub fn front_is_middle_only(cpu: &Cpu) -> bool {
+    cpu.host.glide.as_ref().is_some_and(|glide| glide.front_middle_only)
 }
 
 /// The same picture as a texture, when the graphics card draws.
@@ -1073,6 +1269,41 @@ pub fn find(name: &str) -> Option<GuestFn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_games_full_clip_takes_the_whole_canvas() {
+        // 1.23 sets a literal 0, 0, 640, 480 each frame: the whole canvas, at
+        // 4:3 exactly as before.
+        assert_eq!(wide_clip([0, 0, 640, 480], 640), [0, 0, 640, 480]);
+        assert_eq!(wide_clip([0, 0, 640, 480], 854), [0, 0, 854, 480]);
+        // The view's own size, already the canvas's, and a smaller window stay.
+        assert_eq!(wide_clip([0, 0, 854, 480], 854), [0, 0, 854, 480]);
+        assert_eq!(wide_clip([10, 20, 300, 200], 854), [10, 20, 300, 200]);
+        assert_eq!(wide_clip([-5, -5, 2000, 600], 1120), [0, 0, 1120, 480]);
+    }
+
+    #[test]
+    fn a_briefings_frame_frames_the_screen_and_a_hud_does_not() {
+        let mut pixels = vec![UNWRITTEN; WIDTH * HEIGHT];
+        // A briefing's frame: both edge columns, top to bottom, a window inside.
+        for row in pixels.chunks_mut(WIDTH) {
+            row[..20].fill(0x1234);
+            row[WIDTH - 20..].fill(0x1234);
+        }
+        assert!(frames_the_screen(&pixels));
+        // A mission's HUD: panels in the corners and a bar along the bottom,
+        // a few pixels in from the edges.
+        let mut hud = vec![UNWRITTEN; WIDTH * HEIGHT];
+        for (y, row) in hud.chunks_mut(WIDTH).enumerate() {
+            if y < 70 || y > 410 {
+                row[5..150].fill(0x1234);
+                row[WIDTH - 150..WIDTH - 5].fill(0x1234);
+            }
+        }
+        assert!(!frames_the_screen(&hud));
+        // Nothing written: no frame.
+        assert!(!frames_the_screen(&vec![UNWRITTEN; WIDTH * HEIGHT]));
+    }
 
     #[test]
     fn mip_level_as_a_voodoo() {

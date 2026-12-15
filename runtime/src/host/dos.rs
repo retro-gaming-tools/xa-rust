@@ -240,6 +240,8 @@ const FILE_NOT_FOUND: u32 = 2;
 const PATH_NOT_FOUND: u32 = 3;
 const BAD_HANDLE: u32 = 6;
 const NO_MORE_FILES: u32 = 0x12;
+/// A write that failed for another reason than a full disk.
+const WRITE_FAULT: u32 = 0x1d;
 const FIRST_HANDLE: u16 = 5;
 
 fn new_handle(cpu: &mut Cpu, host: u32) -> u32 {
@@ -376,7 +378,10 @@ fn seek(cpu: &mut Cpu) -> Result<u32, u32> {
         _ => SeekFrom::End(distance),
     };
     let open = cpu.host.files.get_mut(&handle).ok_or(BAD_HANDLE)?;
-    let position = open.file.seek(target).map_err(|_| BAD_HANDLE)? as u32;
+    let reached = open.file.seek(target).map_err(|_| BAD_HANDLE)?;
+    // For the log line of a refused allocation (`Cpu::refuse`).
+    cpu.note_file_step(crate::host::FileStep { seek: true, handle, position: reached, asked: 0, came: 0 });
+    let position = reached as u32;
     cpu.edx = (cpu.edx & !0xffff) | position >> 16;
     Ok(position & 0xffff)
 }
@@ -451,6 +456,9 @@ fn new_selector(cpu: &mut Cpu, base: u32) -> u16 {
 }
 
 /// `int 31h`: DPMI, as DOS/4GW gives it.
+/// DPMI's error code for a memory block it can't give: physical memory unavailable.
+const NO_MEMORY: u32 = 0x8013;
+
 fn dpmi_call(cpu: &mut Cpu, ax: u32) -> bool {
     let (bx, cx, dx) = (cpu.ebx & 0xffff, cpu.ecx & 0xffff, cpu.edx & 0xffff);
     let split = |value: u32| (value >> 16, value & 0xffff);
@@ -535,6 +543,13 @@ fn dpmi_call(cpu: &mut Cpu, ax: u32) -> bool {
         0x0501 => {
             let size = bx << 16 | cx;
             let block = cpu.allocate(size);
+            // Refused (too big for the heap, logged): DPMI's "physical memory unavailable",
+            // as DOS/4GW answers, never a fill from address 0.
+            if block == 0 {
+                set_ax(cpu, NO_MEMORY);
+                cpu.cf = true;
+                return true;
+            }
             cpu.fill(block, size, 0);
             let (high, low) = split(block);
             cpu.ebx = (cpu.ebx & !0xffff) | high;
@@ -546,6 +561,12 @@ fn dpmi_call(cpu: &mut Cpu, ax: u32) -> bool {
         0x0503 => {
             let (size, old) = (bx << 16 | cx, (cpu.esi & 0xffff) << 16 | cpu.edi & 0xffff);
             let block = cpu.allocate(size);
+            // Refused: the old block stays as it was.
+            if block == 0 {
+                set_ax(cpu, NO_MEMORY);
+                cpu.cf = true;
+                return true;
+            }
             let keep = cpu.r32(old.wrapping_sub(12)).min(size);
             let data = cpu.bytes(old, keep).to_vec();
             cpu.bytes_mut(block, keep).copy_from_slice(&data);
@@ -813,17 +834,23 @@ fn dos_call(cpu: &mut Cpu, ah: u32) -> bool {
             result(cpu, outcome);
         }
         0x40 => {
-            let data = cpu.bytes(at(cpu, DS, cpu.edx), cpu.ecx).to_vec();
+            let (source, size) = (at(cpu, DS, cpu.edx), cpu.ecx);
             let outcome = match host_handle(cpu) {
-                Some(host) => match cpu.host.files.get_mut(&host) {
-                    Some(open) => {
-                        crate::loader::config_written(&open.path);
-                        open.file.write_all(&data).map(|_| data.len() as u32).map_err(|_| BAD_HANDLE)
+                Some(host) => match cpu.host.files.get(&host).map(|open| open.path.clone()) {
+                    Some(path) => {
+                        crate::loader::config_written(&path);
+                        // A full disk: fewer bytes written, as DOS says it, so the game can
+                        // tell a cut-off save (until 2026-12-13 every write counted as done).
+                        match super::kernel32::write_file(cpu, host, source, size) {
+                            (count, None | Some(super::kernel32::WriteFailure::DiskFull)) => Ok(count),
+                            (_, Some(super::kernel32::WriteFailure::Fault)) => Err(WRITE_FAULT),
+                        }
                     }
                     None => Err(BAD_HANDLE),
                 },
                 // Standard output and error go to the log.
                 None if (cpu.ebx as u16) < FIRST_HANDLE => {
+                    let data = cpu.bytes(source, size).to_vec();
                     print!("{}", String::from_utf8_lossy(&data));
                     Ok(data.len() as u32)
                 }

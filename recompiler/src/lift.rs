@@ -776,15 +776,18 @@ fn translate(i: &Instruction, live: u32) -> Option<String> {
         M::Stc => "cpu.cf = true;".to_string(),
         M::Cmc => "cpu.cf = !cpu.cf;".to_string(),
         M::Cpuid => "cpu.cpuid();".to_string(),
-        M::Movsb => format!("cpu.movs(1, {});", i.has_rep_prefix()),
-        M::Movsw => format!("cpu.movs(2, {});", i.has_rep_prefix()),
-        M::Movsd if i.op0_kind() != OpKind::Register => format!("cpu.movs(4, {});", i.has_rep_prefix()),
-        M::Stosb => format!("cpu.stos(1, {});", i.has_rep_prefix()),
-        M::Stosw => format!("cpu.stos(2, {});", i.has_rep_prefix()),
-        M::Stosd => format!("cpu.stos(4, {});", i.has_rep_prefix()),
-        M::Lodsb => format!("cpu.lods(1, {});", i.has_rep_prefix()),
-        M::Lodsw => format!("cpu.lods(2, {});", i.has_rep_prefix()),
-        M::Lodsd => format!("cpu.lods(4, {});", i.has_rep_prefix()),
+        // On movs, stos and lods, `repne` repeats just as `rep` does: the
+        // processor ignores the flags for them. Watcom's memcpy uses `repnz movs`
+        // (found in Z, 2026-11-11).
+        M::Movsb => format!("cpu.movs(1, {});", repeats(i)),
+        M::Movsw => format!("cpu.movs(2, {});", repeats(i)),
+        M::Movsd if i.op0_kind() != OpKind::Register => format!("cpu.movs(4, {});", repeats(i)),
+        M::Stosb => format!("cpu.stos(1, {});", repeats(i)),
+        M::Stosw => format!("cpu.stos(2, {});", repeats(i)),
+        M::Stosd => format!("cpu.stos(4, {});", repeats(i)),
+        M::Lodsb => format!("cpu.lods(1, {});", repeats(i)),
+        M::Lodsw => format!("cpu.lods(2, {});", repeats(i)),
+        M::Lodsd => format!("cpu.lods(4, {});", repeats(i)),
         M::Scasb => format!("cpu.scas(1, {});", repeat(i)),
         M::Scasw => format!("cpu.scas(2, {});", repeat(i)),
         M::Scasd => format!("cpu.scas(4, {});", repeat(i)),
@@ -793,6 +796,10 @@ fn translate(i: &Instruction, live: u32) -> Option<String> {
         M::Cmpsd if i.op0_kind() != OpKind::Register => format!("cpu.cmps(4, {});", repeat(i)),
         _ => return None,
     })
+}
+
+fn repeats(i: &Instruction) -> bool {
+    i.has_rep_prefix() || i.has_repne_prefix()
 }
 
 fn repeat(i: &Instruction) -> u32 {

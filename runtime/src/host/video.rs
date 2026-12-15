@@ -61,7 +61,6 @@ const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
-const STATS_FRAMES: usize = 120;
 const BLEND_NONE: u32 = 0;
 const BLEND_ALPHA: u32 = 1;
 const MESSAGEBOX_ERROR: u32 = 0x10;
@@ -98,6 +97,10 @@ struct GlScreen {
     shown: u32,
     /// Whether the surface went over it.
     overlay_shown: bool,
+    /// The overlay's pixels (`Video::hud`) on the card.
+    hud_texture: u32,
+    /// Whether the overlay goes over the picture.
+    hud_shown: bool,
     swap: unsafe extern "C" fn(Pointer) -> bool,
     size: unsafe extern "C" fn(Pointer, *mut c_int, *mut c_int) -> bool,
     size_in_pixels: unsafe extern "C" fn(Pointer, *mut c_int, *mut c_int) -> bool,
@@ -126,12 +129,16 @@ impl GlScreen {
         let create_surface: unsafe extern "C" fn(c_int, c_int, u32) -> Pointer = symbol(library, "SDL_CreateSurface");
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
+        // The OpenGL driver may have put in its own fault handlers.
+        crate::sys::catch_faults();
         if context.is_null() {
             println!("no OpenGL 3.3 here, so the processor draws");
             return None;
         }
         let made = (|| {
             let gl = Gl::load(address)?;
+            // Anti-aliasing's functions, from the same context (none: it stays off).
+            recomp_msaa::load(address);
             let (renderer, version) = (gl.string(gl::RENDERER), gl.string(gl::VERSION));
             let lower = renderer.to_lowercase();
             if !forced && ["llvmpipe", "softpipe", "swrast", "software"].iter().any(|name| lower.contains(name)) {
@@ -151,7 +158,7 @@ impl GlScreen {
             if renderer.is_null() {
                 return None;
             }
-            let (frame, overlay) = (gl.texture(gl::LINEAR), gl.texture(gl::NEAREST));
+            let (frame, overlay, hud_texture) = (gl.texture(gl::LINEAR), gl.texture(gl::NEAREST), gl.texture(gl::NEAREST));
             let screen = GlScreen {
                 gl: Box::leak(Box::new(gl)),
                 cover,
@@ -160,6 +167,8 @@ impl GlScreen {
                 surface,
                 shown: 0,
                 overlay_shown: false,
+                hud_texture,
+                hud_shown: false,
                 swap: symbol(library, "SDL_GL_SwapWindow"),
                 size: symbol(library, "SDL_GetWindowSize"),
                 size_in_pixels: symbol(library, "SDL_GetWindowSizeInPixels"),
@@ -184,12 +193,87 @@ impl GlScreen {
     }
 
     /// Where the picture is in a window of this size: x, y, width and height.
-    fn area(&self, window: Pointer, in_pixels: bool) -> (c_int, c_int, c_int, c_int) {
+    /// `shape` is the picture's size (`Video::picture`).
+    fn area(&self, window: Pointer, in_pixels: bool, shape: (c_int, c_int)) -> (c_int, c_int, c_int, c_int) {
         let (mut width, mut height) = (0, 0);
         unsafe { (if in_pixels { self.size_in_pixels } else { self.size })(window, &mut width, &mut height) };
-        gl::letterbox((width, height), (WIDTH, HEIGHT))
+        gl::letterbox((width, height), shape)
     }
 }
+
+/// Where the game's 640x480 is in a picture: its size, and the game's
+/// columns in it, their first and how many, all in the picture's pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Columns {
+    picture: (c_int, c_int),
+    first: c_int,
+    count: c_int,
+}
+
+impl Columns {
+    /// The game's own picture, before Glide opens.
+    const GAME: Columns = Columns { picture: (WIDTH, HEIGHT), first: 0, count: WIDTH };
+
+    /// A window position in the picture's area `area` as a game position.
+    fn to_game(&self, area: (c_int, c_int, c_int, c_int), x: f32, y: f32) -> (f32, f32) {
+        let (left, top, width, height) = area;
+        let across = self.picture.0 as f32 / width as f32;
+        (((x - left as f32) * across - self.first as f32) * WIDTH as f32 / self.count as f32, (y - top as f32) * HEIGHT as f32 / height as f32)
+    }
+
+    /// A movement in window pixels as one in game pixels.
+    fn moved(&self, area: (c_int, c_int, c_int, c_int), dx: f32, dy: f32) -> (f32, f32) {
+        let (_, _, width, height) = area;
+        (dx * self.picture.0 as f32 / width as f32 * WIDTH as f32 / self.count as f32, dy * HEIGHT as f32 / height as f32)
+    }
+
+    /// A game position as a window position.
+    fn to_window(&self, area: (c_int, c_int, c_int, c_int), x: f32, y: f32) -> (f32, f32) {
+        let (left, top, width, height) = area;
+        let in_picture = self.first as f32 + x * self.count as f32 / WIDTH as f32;
+        (left as f32 + in_picture * width as f32 / self.picture.0 as f32, top as f32 + y * height as f32 / HEIGHT as f32)
+    }
+
+    /// Where to put the whole picture so that the game's columns alone fill the
+    /// largest 4:3 area of a window this size (user, 2026-12-14: "do it like in
+    /// fakk 2 where we scale the menu to fit the height"): the picture's area,
+    /// reaching past that box on both sides, and the box. Frames whose sides are
+    /// black anyway (a menu, a briefing) are shown this way, so a menu fills the
+    /// display's height whatever shape the 3D has.
+    fn middle_filling(&self, window: (c_int, c_int)) -> ((c_int, c_int, c_int, c_int), (c_int, c_int, c_int, c_int)) {
+        let shown = gl::letterbox(window, (self.count, self.picture.1));
+        let (x, y, width, height) = shown;
+        let left = (self.first as i64 * width as i64 / self.count as i64) as c_int;
+        let whole = (self.picture.0 as i64 * width as i64 / self.count as i64) as c_int;
+        ((x - left, y, whole, height), shown)
+    }
+
+    /// The part of the picture's area that holds the game's columns.
+    fn middle(&self, area: (c_int, c_int, c_int, c_int)) -> (c_int, c_int, c_int, c_int) {
+        let (x, y, width, height) = area;
+        if self.first == 0 && self.count == self.picture.0 {
+            return area;
+        }
+        let left = (width as i64 * self.first as i64 / self.picture.0 as i64) as c_int;
+        let inner = (width as i64 * self.count as i64 / self.picture.0 as i64) as c_int;
+        (x + left, y, inner, height)
+    }
+}
+
+/// The window's size for a canvas this wide: `WINDOW_SCALE` times it, made
+/// smaller, keeping its shape, where the display is narrower than that (a
+/// 21:9 canvas twice over is 2240 wide).
+fn window_size(canvas: c_int, display: Option<(c_int, c_int)>) -> (c_int, c_int) {
+    let (width, height) = (canvas * WINDOW_SCALE, HEIGHT * WINDOW_SCALE);
+    match display {
+        Some((display_width, _)) if display_width > 0 && width > display_width * 9 / 10 => {
+            let fitted = display_width * 9 / 10;
+            (fitted, (fitted as i64 * height as i64 / width as i64) as c_int)
+        }
+        _ => (width, height),
+    }
+}
+
 
 type Pointer = *mut c_void;
 
@@ -215,8 +299,21 @@ pub struct Video {
     /// A short line over the game and when it began (`host::show_note`).
     note: Option<(String, Instant)>,
     frame_times: VecDeque<f32>,
-    present_time: f32,
+    /// The frame counter and notes, drawn by the `recomp-hud` crate.
+    hud: Option<recomp_hud::Hud>,
     fullscreen: bool,
+    /// The picture's width in game pixels: 640 until Glide opens, then the
+    /// canvas `host::aspect` settled (`use_canvas`), with the game's 640
+    /// columns in its middle. The window's renderer, without OpenGL, shows it
+    /// at this size.
+    canvas: c_int,
+    /// With OpenGL: the picture's own size and the game's columns in it
+    /// (2560x1440 at 16:9, the columns from 320, 1920 of them).
+    columns: Columns,
+    /// Whether the frame shown has black sides (Glide's `front_is_middle_only`):
+    /// then its game columns alone fill the window's 4:3 area (`Columns::middle_filling`).
+    middle_only: bool,
+    set_logical: unsafe extern "C" fn(Pointer, c_int, c_int, c_int) -> bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
     set_swap_interval: unsafe extern "C" fn(c_int) -> bool,
@@ -279,6 +376,17 @@ impl Video {
                 return None;
             }
             init(INIT_GAMEPAD); // The game runs without one.
+            // The picture's shape is settled now, with the display's for *Auto*
+            // (`host::aspect`); headless runs never get here and stay 4:3.
+            let primary: unsafe extern "C" fn() -> u32 = symbol(library, "SDL_GetPrimaryDisplay");
+            let current_mode: unsafe extern "C" fn(u32) -> *const DisplayMode = symbol(library, "SDL_GetCurrentDisplayMode");
+            let display = current_mode(primary()).as_ref().map(|mode| (mode.width, mode.height));
+            let canvas = crate::host::aspect::settle(display);
+            let chosen = crate::host::aspect::NAMES[crate::host::aspect::chosen()];
+            println!("aspect {chosen}: canvas {canvas}x480 for Glide, display {display:?}");
+            // The window has the canvas's shape from the start, twice the game's
+            // size, smaller where the display is narrower than that.
+            let (window_width, window_height) = window_size(canvas as c_int, display);
             let name = CString::new(title).unwrap();
             // The window is drawn with OpenGL, so that Glide can draw on the
             // graphics card, unless the player chose the processor with
@@ -298,7 +406,7 @@ impl Video {
                 set_attribute(GL_CONTEXT_MAJOR_VERSION, 3);
                 set_attribute(GL_CONTEXT_MINOR_VERSION, 3);
                 set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_CORE);
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags | WINDOW_OPENGL);
+                window = create_window(name.as_ptr(), window_width, window_height, flags | WINDOW_OPENGL);
                 if !window.is_null() {
                     screen = GlScreen::open(library, window, choice == "gpu");
                     if screen.is_none() {
@@ -308,7 +416,7 @@ impl Video {
                 }
             }
             if window.is_null() {
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags);
+                window = create_window(name.as_ptr(), window_width, window_height, flags);
             }
             if window.is_null() {
                 return None;
@@ -353,9 +461,13 @@ impl Video {
                 shown_frame: None,
                 stats: false,
                 note: None,
-                frame_times: VecDeque::with_capacity(STATS_FRAMES),
-                present_time: 0.0,
+                frame_times: VecDeque::with_capacity(recomp_hud::FRAMES),
+                hud: recomp_hud::Hud::load(library, sys::symbol),
                 fullscreen,
+                canvas: WIDTH,
+                columns: Columns::GAME,
+                middle_only: false,
+                set_logical,
                 vsync,
                 set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
                 set_render_vsync: symbol(library, "SDL_SetRenderVSync"),
@@ -416,6 +528,13 @@ pub struct DisplayMode {
     refresh_rate: f32,
 }
 
+impl DisplayMode {
+    /// The display's width and height in pixels.
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+}
+
 impl Video {
     /// How long the display's refresh takes, where the window is now.
     pub fn refresh(&self) -> Duration {
@@ -451,35 +570,55 @@ impl Video {
         self.gl.as_ref().map(|screen| screen.gl)
     }
 
+    /// Where the picture goes in the window, in its points or pixels: for a
+    /// frame with black sides (`middle_only`) so that its game columns fill the
+    /// window's largest 4:3 area, otherwise as large as its shape fits.
+    fn placed(&self, screen: &GlScreen, in_pixels: bool) -> (c_int, c_int, c_int, c_int) {
+        if self.middle_only && self.columns.first > 0 {
+            let (mut width, mut height) = (0, 0);
+            unsafe { (if in_pixels { screen.size_in_pixels } else { screen.size })(self.window, &mut width, &mut height) };
+            return self.columns.middle_filling((width, height)).0;
+        }
+        screen.area(self.window, in_pixels, self.columns.picture)
+    }
+
     /// Turns a mouse event's window position into the game's.
+    /// On a canvas wider than 640, the game's columns start `margin` in, so
+    /// that the game still gets 0 to 639 where its picture is.
     fn convert(&self, event: &mut Event) {
+        let kind = event.u32_at(0);
+        let mouse = matches!(kind, EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN | EVENT_MOUSE_BUTTON_UP);
+        let margin = ((self.canvas - WIDTH) / 2) as f32;
         let Some(screen) = self.gl.as_ref() else {
             unsafe { (self.convert_coordinates)(self.renderer, event) };
+            if mouse {
+                event.set_f32(28, event.f32_at(28) - margin);
+            }
             return;
         };
-        let kind = event.u32_at(0);
-        if !matches!(kind, EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN | EVENT_MOUSE_BUTTON_UP) {
+        if !mouse {
             return;
         }
-        let (x, y, width, height) = screen.area(self.window, false);
-        let (across, down) = (WIDTH as f32 / width as f32, HEIGHT as f32 / height as f32);
-        event.set_f32(28, (event.f32_at(28) - x as f32) * across);
-        event.set_f32(32, (event.f32_at(32) - y as f32) * down);
+        let area = self.placed(screen, false);
+        let (x, y) = self.columns.to_game(area, event.f32_at(28), event.f32_at(32));
+        event.set_f32(28, x);
+        event.set_f32(32, y);
         if kind == EVENT_MOUSE_MOTION {
-            event.set_f32(36, event.f32_at(36) * across);
-            event.set_f32(40, event.f32_at(40) * down);
+            let (dx, dy) = self.columns.moved(area, event.f32_at(36), event.f32_at(40));
+            event.set_f32(36, dx);
+            event.set_f32(40, dy);
         }
     }
 
     /// Where a game position is in the window.
     fn game_to_window(&self, x: f32, y: f32) -> (f32, f32) {
         let Some(screen) = self.gl.as_ref() else {
+            let x = x + ((self.canvas - WIDTH) / 2) as f32;
             let (mut window_x, mut window_y) = (0.0, 0.0);
             unsafe { (self.to_window)(self.renderer, x, y, &mut window_x, &mut window_y) };
             return (window_x, window_y);
         };
-        let (left, top, width, height) = screen.area(self.window, false);
-        (left as f32 + x * width as f32 / WIDTH as f32, top as f32 + y * height as f32 / HEIGHT as f32)
+        self.columns.to_window(self.placed(screen, false), x, y)
     }
 
     /// Empties the surface that goes over the picture, for new drawing.
@@ -519,6 +658,7 @@ impl Video {
     }
 
     fn draw_gl(&mut self, picture: Picture, overlay: bool) {
+        let Some(placed) = self.gl.as_ref().map(|screen| self.placed(screen, true)) else { return };
         let Some(screen) = self.gl.as_mut() else { return };
         let gl = screen.gl;
         screen.overlay_shown = overlay;
@@ -534,6 +674,7 @@ impl Video {
             }
             let (mut width, mut height) = (0, 0);
             (screen.size_in_pixels)(self.window, &mut width, &mut height);
+            let window_height = height;
             (gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
             (gl.viewport)(0, 0, width, height);
             (gl.disable)(gl::SCISSOR_TEST);
@@ -541,12 +682,18 @@ impl Video {
             (gl.color_mask)(1, 1, 1, 1);
             (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
             (gl.clear)(gl::COLOR_BUFFER_BIT);
-            let (x, y, width, height) = screen.area(self.window, true);
+            // A menu's picture reaches past its 4:3 box, with black beside the
+            // game's columns there (Glide's `clear_margins`), or past the window.
+            let area = placed;
+            let (x, y, width, height) = area;
             (gl.viewport)(x, y, width, height);
             if screen.shown != 0 {
-                screen.cover.draw(gl, screen.shown, true, false);
+                screen.cover.draw(gl, screen.shown, true);
             }
             if overlay {
+                // 640x480, over the game's own columns.
+                let (x, y, width, height) = self.columns.middle(area);
+                (gl.viewport)(x, y, width, height);
                 (screen.flush)(self.renderer);
                 let pixels = *((screen.surface as *const u8).add(SURFACE_PIXELS) as *const *const c_void);
                 (gl.bind_texture)(gl::TEXTURE_2D, screen.overlay);
@@ -555,7 +702,17 @@ impl Video {
                 // multiplied by their alpha.
                 (gl.enable)(gl::BLEND);
                 (gl.blend_func)(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
-                screen.cover.draw(gl, screen.overlay, true, false);
+                screen.cover.draw(gl, screen.overlay, true);
+                (gl.disable)(gl::BLEND);
+            }
+            if let Some(pixels) = self.hud.as_ref().filter(|_| screen.hud_shown).and_then(|hud| hud.pixels()) {
+                // Its own corner of the window, at the window's resolution.
+                (gl.viewport)(0, window_height - pixels.height, pixels.width, pixels.height);
+                (gl.bind_texture)(gl::TEXTURE_2D, screen.hud_texture);
+                (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, pixels.width, pixels.height, 0, gl::RGBA, gl::UNSIGNED_BYTE, pixels.data);
+                (gl.enable)(gl::BLEND);
+                (gl.blend_func)(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
+                screen.cover.draw(gl, screen.hud_texture, true);
                 (gl.disable)(gl::BLEND);
             }
         }
@@ -567,10 +724,7 @@ impl Video {
     }
 
     pub fn record_frame(&mut self, milliseconds: f32) {
-        if self.frame_times.len() == STATS_FRAMES {
-            self.frame_times.pop_front();
-        }
-        self.frame_times.push_back(milliseconds);
+        recomp_hud::record_frame(&mut self.frame_times, milliseconds);
     }
 
     /// Shows a line for `NOTE_TIME`, as `host::show_note` asks.
@@ -583,62 +737,28 @@ impl Video {
         self.note.as_ref().is_some_and(|(_, since)| since.elapsed() < NOTE_TIME)
     }
 
-    /// Draws the note in the frame counter's style, below it when it shows.
-    fn draw_note(&self) {
-        const LEFT: f32 = 4.0;
-        const GLYPH: f32 = 8.0;
-        const BELOW_STATS: f32 = 86.0;
-        let Some((text, _)) = self.note.as_ref().filter(|_| self.note_showing()) else { return };
-        let top = if self.stats { BELOW_STATS } else { 4.0 };
-        let line = CString::new(text.as_str()).unwrap_or_default();
-        unsafe {
-            (self.set_blend)(self.renderer, BLEND_ALPHA);
-            (self.set_color)(self.renderer, 0, 0, 0, 225);
-            let panel = [LEFT - 2.0, top - 2.0, text.len() as f32 * GLYPH + 4.0, GLYPH + 4.0];
-            (self.fill_rect)(self.renderer, panel.as_ptr());
-            (self.set_color)(self.renderer, 255, 255, 255, 255);
-            (self.debug_text)(self.renderer, LEFT, top, line.as_ptr());
-            (self.set_blend)(self.renderer, BLEND_NONE);
-        }
+    /// Draws the frame counter, when it's on, and the note, on `renderer`
+    /// with `scale` pixels to a unit.
+    fn draw_hud(&self, renderer: Pointer, scale: f32) {
+        let Some(hud) = self.hud.as_ref() else { return };
+        let note = self.note.as_ref().filter(|_| self.note_showing()).map(|(text, _)| text.as_str());
+        hud.draw(renderer, scale, self.stats.then_some(&self.frame_times), note);
     }
 
-    fn draw_stats(&self) {
-        const LEFT: f32 = 4.0;
-        const TOP: f32 = 4.0;
-        const GRAPH_TOP: f32 = 24.0;
-        const SECOND_LINE: f32 = 11.0;
-        const GRAPH_HEIGHT: f32 = 50.0; // A pixel is a millisecond.
-        const THIRTY_FPS: f32 = 1000.0 / 30.0;
-        const GOOD: f32 = THIRTY_FPS + 3.0; // Room for the timer's jitter.
-        const SLOW: f32 = 50.0;
-        let width = STATS_FRAMES as f32;
-        let bottom = TOP + GRAPH_TOP + GRAPH_HEIGHT;
-        let count = self.frame_times.len().max(1) as f32;
-        let average = self.frame_times.iter().sum::<f32>() / count;
-        let longest = self.frame_times.iter().fold(0.0f32, |a, b| a.max(*b));
-        let text = format!("{:.0} FPS {:.1} ms max {:.0}", 1000.0 / average.max(0.1), average, longest);
-        let text = CString::new(text).unwrap();
-        let shown = CString::new(format!("display {:.1} ms", self.present_time)).unwrap();
-        unsafe {
-            (self.set_blend)(self.renderer, BLEND_ALPHA);
-            (self.set_color)(self.renderer, 0, 0, 0, 225);
-            let panel = [LEFT - 2.0, TOP - 2.0, width + 56.0, GRAPH_TOP + GRAPH_HEIGHT + 4.0];
-            (self.fill_rect)(self.renderer, panel.as_ptr());
-            for (column, milliseconds) in self.frame_times.iter().enumerate() {
-                let (red, green) = if *milliseconds <= GOOD { (60, 220) } else if *milliseconds <= SLOW { (240, 200) } else { (240, 50) };
-                (self.set_color)(self.renderer, red, green, 60, 255);
-                let x = LEFT + column as f32;
-                (self.draw_line)(self.renderer, x, bottom, x, bottom - milliseconds.min(GRAPH_HEIGHT));
-            }
-            (self.set_color)(self.renderer, 255, 255, 255, 110);
-            for target in [1000.0 / 60.0, THIRTY_FPS] {
-                (self.draw_line)(self.renderer, LEFT, bottom - target, LEFT + width, bottom - target);
-            }
-            (self.set_color)(self.renderer, 255, 255, 255, 255);
-            (self.debug_text)(self.renderer, LEFT, TOP, text.as_ptr());
-            (self.debug_text)(self.renderer, LEFT, TOP + SECOND_LINE, shown.as_ptr());
-            (self.set_blend)(self.renderer, BLEND_NONE);
+    /// Makes the overlay's surface for this window's height and empties it,
+    /// and gives its renderer and the pixels a unit. None without OpenGL (the
+    /// window's own renderer draws the overlay then, a unit a pixel of the
+    /// game's 640x480 picture) or if SDL won't make it.
+    fn hud_for_gl(&mut self) -> Option<(Pointer, f32)> {
+        let screen = self.gl.as_ref()?;
+        let (mut width, mut height) = (0, 0);
+        unsafe { (screen.size_in_pixels)(self.window, &mut width, &mut height) };
+        let fit = self.hud.as_mut()?.fit(height)?;
+        if fit.made {
+            crate::runlog::line(&format!("overlay drawn at the window's resolution: {} pixels a unit, window {width}x{height}", fit.scale));
         }
+        self.hud.as_ref()?.clear(fit.renderer);
+        Some((fit.renderer, fit.scale))
     }
 }
 
@@ -687,6 +807,19 @@ impl Video {
             if !texture.is_null() {
                 self.texture = texture;
             }
+        }
+    }
+
+    /// From now on the picture is `canvas` game pixels wide, with the game's
+    /// 640 columns in its middle: Glide's, when it opens (`host::aspect`).
+    /// `picture` is its size in its own pixels and `margin` where the game's
+    /// columns start in it.
+    pub fn use_canvas(&mut self, canvas: usize, picture: (usize, usize), margin: usize) {
+        self.canvas = canvas as c_int;
+        let picture = (picture.0 as c_int, picture.1 as c_int);
+        self.columns = Columns { picture, first: margin as c_int, count: picture.0 - 2 * margin as c_int };
+        if self.gl.is_none() {
+            unsafe { (self.set_logical)(self.renderer, self.canvas, HEIGHT, LOGICAL_LETTERBOX) };
         }
     }
 }
@@ -892,6 +1025,22 @@ fn toggle_vsync(cpu: &mut Cpu) {
     crate::host::show_note(cpu, &format!("VSync {} ({key})", if on { "on" } else { "off" }));
 }
 
+/// Steps the anti-aliasing of Glide on the graphics card to the next level (off, 2x, 4x, 8x, as
+/// far as the card goes), says which, and keeps it as the launcher's *Anti-aliasing* row
+/// (`msaa=`) for the next start. Scripted runs don't keep it.
+fn step_anti_aliasing(cpu: &mut Cpu) {
+    use crate::host::hotkeys;
+    let key = hotkeys::display_name(hotkeys::key(hotkeys::ANTI_ALIASING));
+    let Some((level, most)) = crate::host::glide::step_msaa(cpu) else {
+        crate::host::show_note(cpu, &format!("Anti-aliasing is for 3D drawn by the graphics card ({key})"));
+        return;
+    };
+    if most > 1 && !cpu.host.script.scripted {
+        crate::host::launcher::save_setting(cpu.host.title, "msaa", &level.to_string());
+    }
+    crate::host::show_note(cpu, &recomp_msaa::note(level, most, &key));
+}
+
 /// A script's `hotkey:NAME` step: does what pressing that hotkey's key does.
 pub fn script_hotkey(cpu: &mut Cpu, name: &str) {
     use crate::host::hotkeys;
@@ -913,6 +1062,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
     }
     match hotkey {
         hotkeys::STATS => toggle_stats(cpu),
+        hotkeys::ANTI_ALIASING => step_anti_aliasing(cpu),
         hotkeys::VSYNC => toggle_vsync(cpu),
         hotkeys::FULLSCREEN => {
             if let Some(video) = cpu.host.video.as_mut() {
@@ -963,18 +1113,17 @@ pub fn pump(cpu: &mut Cpu) {
                 let (pixels, _) = crate::host::ddraw::frame_for_window(cpu)?;
                 Some(Picture::Pixels(pixels as *const c_void, WIDTH, HEIGHT, gl::RGB, gl::UNSIGNED_SHORT_5_6_5))
             });
+            video.middle_only = crate::host::glide::front_is_middle_only(cpu);
             if let Some(picture) = picture {
                 let started = Instant::now();
-                let overlay = video.stats || video.note_showing();
-                if overlay {
-                    video.clear_overlay();
+                let hud = (video.stats || video.note_showing()).then(|| video.hud_for_gl()).flatten();
+                if let Some((renderer, scale)) = hud {
+                    video.draw_hud(renderer, scale);
                 }
-                if video.stats {
-                    video.draw_stats();
+                if let Some(screen) = video.gl.as_mut() {
+                    screen.hud_shown = hud.is_some();
                 }
-                video.draw_note();
-                video.present_gl(picture, overlay);
-                video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
+                video.present_gl(picture, false);
                 cpu.host.presented += started.elapsed().as_secs_f64();
                 video.last_present = Instant::now();
             }
@@ -994,14 +1143,9 @@ pub fn pump(cpu: &mut Cpu) {
                 (video.set_color)(video.renderer, 0, 0, 0, 255);
                 (video.render_clear)(video.renderer);
                 (video.render_texture)(video.renderer, video.texture, std::ptr::null(), std::ptr::null());
-                if video.stats {
-                    video.draw_stats();
-                }
-                video.draw_note();
+                video.draw_hud(video.renderer, 1.0);
                 (video.render_present)(video.renderer);
             }
-            // Smoothed, so the number can be read.
-            video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
             cpu.host.presented += started.elapsed().as_secs_f64();
             video.last_present = Instant::now();
         }
@@ -1016,4 +1160,58 @@ pub fn mouse_buttons(cpu: &Cpu) -> u32 {
     // A controller's clicks count too: its A and B as left and right.
     let pad = cpu.host.pad.held & 3;
     (held >> 1 & 1) | (held >> 3 & 1) << 1 | (held >> 2 & 1) << 2 | pad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_takes_the_canvas_shape_and_fits_the_display() {
+        assert_eq!(window_size(640, Some((1920, 1080))), (1280, 960));
+        assert_eq!(window_size(854, Some((1920, 1080))), (1708, 960));
+        // 21:9 twice over is 2240 wide: 90% of a 1920 display, the same shape.
+        assert_eq!(window_size(1120, Some((1920, 1080))), (1728, 740));
+        assert_eq!(window_size(1120, None), (2240, 960));
+    }
+
+    #[test]
+    fn the_game_columns_are_the_middle_of_a_wide_picture() {
+        // At 4:3 the whole area, as before, and the game's positions as before.
+        let four_three = Columns { picture: (1920, 1440), first: 0, count: 1920 };
+        assert_eq!(four_three.middle((10, 20, 1280, 960)), (10, 20, 1280, 960));
+        assert_eq!(four_three.to_game((10, 20, 1280, 960), 10.0 + 640.0, 20.0 + 480.0), (320.0, 240.0));
+        assert_eq!(Columns::GAME.to_game((0, 0, 1280, 960), 1280.0, 960.0), (640.0, 480.0));
+        // 2560x1440 at 16:9 shown in a 2560x1440 window: the columns from 320.
+        let wide = Columns { picture: (2560, 1440), first: 320, count: 1920 };
+        let area = (0, 0, 2560, 1440);
+        assert_eq!(wide.middle(area), (320, 0, 1920, 1440));
+        assert_eq!(wide.to_game(area, 320.0, 0.0), (0.0, 0.0));
+        assert_eq!(wide.to_game(area, 1280.0, 720.0), (320.0, 240.0));
+        assert_eq!(wide.to_window(area, 320.0, 240.0), (1280.0, 720.0));
+        assert_eq!(wide.moved(area, 3.0, 3.0), (1.0, 1.0));
+    }
+
+    /// A menu fills the window's height, as in FAKK 2 (user, 2026-12-14: 3440x1440 on a
+    /// 1920x1080 display showed the menu small, with black on all four sides).
+    #[test]
+    fn a_menus_columns_fill_the_windows_height() {
+        // 3440x1440 at 3 pixels a game pixel: the game's 1920 columns from 760.
+        let ultrawide = Columns { picture: (3440, 1440), first: 760, count: 1920 };
+        let (area, shown) = ultrawide.middle_filling((1920, 1080));
+        // The 4:3 box is 1440x1080 in the middle of the 1920x1080 window, the whole
+        // picture reaches past it on both sides.
+        assert_eq!(shown, (240, 0, 1440, 1080));
+        assert_eq!(area, (240 - 570, 0, 2580, 1080));
+        assert_eq!(ultrawide.middle(area), shown);
+        // The mouse: the box's corners are the game's.
+        assert_eq!(ultrawide.to_game(area, 240.0, 0.0), (0.0, 0.0));
+        assert_eq!(ultrawide.to_game(area, 1680.0, 1080.0), (640.0, 480.0));
+        assert_eq!(ultrawide.to_window(area, 320.0, 240.0), (960.0, 540.0));
+        // On a 3440x1440 display: 1920x1440 in the middle, the full height.
+        assert_eq!(ultrawide.middle_filling((3440, 1440)).1, (760, 0, 1920, 1440));
+        // A 4:3 picture is placed as before.
+        let four_three = Columns { picture: (1920, 1440), first: 0, count: 1920 };
+        assert_eq!(four_three.middle_filling((1920, 1080)).0, (240, 0, 1440, 1080));
+    }
 }

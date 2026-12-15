@@ -10,9 +10,16 @@
 //! Buffers keep the game's top row first (see `gl`). 2D that the game writes
 //! to the frame buffer is uploaded as a 640x480 texture and drawn over the
 //! buffer, leaving out the pixels the game didn't write.
+//!
+//! With anti-aliasing (`recomp_msaa`), each of the two buffers has a
+//! multisampled copy that the 3D (triangles and clears) is drawn into. Only
+//! the back buffer is drawn into, and it's resolved into its texture before
+//! anything else reads or writes it, and at the swap, so the front buffer's
+//! texture is always the picture. The same as the shared runtime's.
 
 use super::gl::{self, Cover, Gl};
 use super::glide_raster::{Pipeline, Snapshot, Texture, Vertex};
+use super::wide_hud::Side;
 use super::{GAME_HEIGHT, GAME_WIDTH};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -32,10 +39,12 @@ in vec3 a_position;
 in vec4 a_color;
 in vec2 a_texture;
 uniform vec2 u_texture_scale;
+// Half the canvas's width in game pixels: 320 at 4:3 (see `host::aspect`).
+uniform float u_half_width;
 out vec4 v_color;
 out vec3 v_texture;
 void main() {
-    gl_Position = vec4(a_position.x / 320.0 - 1.0, a_position.y / 240.0 - 1.0, 0.0, 1.0);
+    gl_Position = vec4(a_position.x / u_half_width - 1.0, a_position.y / 240.0 - 1.0, 0.0, 1.0);
     v_color = a_color;
     v_texture = vec3(a_texture * u_texture_scale, a_position.z);
 }
@@ -214,7 +223,15 @@ pub struct Gpu {
     gl: &'static Gl,
     width: i32,
     height: i32,
-    scale: i32,
+    /// Buffer pixels to a game pixel: down, and across the game's 2D (the
+    /// height over 480, such as 2.25 for 1080).
+    unit: f32,
+    /// Buffer pixels to a game pixel across the 3D: the width over the
+    /// canvas's game pixels, a hair from `unit` (2560 / 854 at 16:9).
+    across: f32,
+    /// Where the game's 640 columns start on the canvas, in buffer pixels:
+    /// 0 at 4:3 (see `host::aspect`).
+    margin: i32,
     /// The two buffers the game swaps, which share one depth buffer.
     buffers: [Target; 2],
     /// The last 3D frame without its pointer (see `Glide::scene`).
@@ -236,6 +253,9 @@ pub struct Gpu {
     /// kept here so that the address stays its own.
     textures: HashMap<usize, (Arc<Texture>, u32)>,
     vertices: Vec<f32>,
+    /// Each buffer's multisampled copy, and the samples per pixel (1 is off).
+    msaa: [recomp_msaa::Multisampled; 2],
+    pub samples: i32,
 }
 
 fn rgb(color: u32) -> [f32; 3] {
@@ -278,11 +298,38 @@ fn blend_factor(factor: u32, for_destination: bool) -> u32 {
     }
 }
 
+/// A clip window in game pixels as buffer pixels: left, top, right, bottom,
+/// `across` and `unit` buffer pixels to a game pixel.
+fn scissor(clip: [i32; 4], across: f32, unit: f32) -> [i32; 4] {
+    let [left, top, right, bottom] = clip.map(|edge| edge.max(0) as f32);
+    [(left * across).round() as i32, (top * unit).round() as i32, (right * across).round() as i32, (bottom * unit).round() as i32]
+}
+
+/// The buffer rows that show the game's rows `first` to `first + count` in
+/// a picture `height` buffer rows high: first and count. A buffer row shows
+/// the game row its middle falls in, as the keyed cover picks it
+/// (`gl::texel_of`), in whole numbers, so no row of another (stale) part of
+/// the texture is let through, also where a middle falls on a row's edge.
+fn buffer_rows(first: i32, count: i32, height: i32) -> [i32; 2] {
+    let rows = GAME_HEIGHT as i32;
+    // The first buffer row whose middle is in game row `row` or below it:
+    // (2 at + 1) rows >= 2 height row, rounded up.
+    let start_of = |row: i32| -(-(2 * height * row - rows)).div_euclid(2 * rows);
+    let (start, end) = (start_of(first), start_of(first + count));
+    [start, end - start]
+}
+
 impl Gpu {
-    /// Sets up the buffers and the shader for a picture `scale` times the game's.
-    pub fn new(gl: &'static Gl, scale: usize) -> Result<Gpu, String> {
-        let scale = scale as i32;
-        let (width, height) = (GAME_WIDTH as i32 * scale, GAME_HEIGHT as i32 * scale);
+    /// Sets up the buffers and the shader for a picture of `size` pixels, such
+    /// as 2560x1440, on a canvas `canvas` game pixels wide (640 at 4:3, 854 at
+    /// 16:9), the game's 640 columns in its middle.
+    pub fn new(gl: &'static Gl, size: (usize, usize), canvas: usize) -> Result<Gpu, String> {
+        let (width, height) = (size.0 as i32, size.1 as i32);
+        let unit = height as f32 / GAME_HEIGHT as f32;
+        let across = width as f32 / canvas as f32;
+        let margin = (width - (GAME_WIDTH as f32 * unit).round() as i32) / 2;
+        let pointer = (POINTER_AREA.0 as f32 * unit).ceil() as i32 + 2;
+        let pointer = (pointer, (POINTER_AREA.1 as f32 * unit).ceil() as i32 + 2);
         let program = gl.program(VERTEX, FRAGMENT, &[c"a_position", c"a_color", c"a_texture"])?;
         let uniform = |name| gl.uniform(program, name);
         let uniforms = Uniforms {
@@ -324,16 +371,19 @@ impl Gpu {
             }
             (gl.use_program)(program);
             (gl.uniform_1i)(gl.uniform(program, c"u_texture"), 0);
+            (gl.uniform_1f)(gl.uniform(program, c"u_half_width"), canvas as f32 / 2.0);
         }
         let buffers = [Target::new(gl, width, height, gl::LINEAR, Some(depth))?, Target::new(gl, width, height, gl::LINEAR, Some(depth))?];
         let gpu = Gpu {
             gl,
             width,
             height,
-            scale,
+            unit,
+            across,
+            margin,
             buffers,
             scene: Target::new(gl, width, height, gl::NEAREST, None)?,
-            pointer: Target::new(gl, POINTER_AREA.0 * scale, POINTER_AREA.1 * scale, gl::NEAREST, None)?,
+            pointer: Target::new(gl, pointer.0, pointer.1, gl::NEAREST, None)?,
             small: Target::new(gl, GAME_WIDTH as i32, GAME_HEIGHT as i32, gl::NEAREST, None)?,
             flat,
             next_flat: 0,
@@ -344,6 +394,9 @@ impl Gpu {
             buffer,
             textures: HashMap::new(),
             vertices: Vec::new(),
+            msaa: [recomp_msaa::Multisampled::new(), recomp_msaa::Multisampled::new()],
+            // `RECOMP_MSAA`, from the launcher's row or `--msaa=N`.
+            samples: recomp_msaa::card().map_or(1, |card| card.level(recomp_msaa::chosen(1))),
         };
         let error = unsafe { (gl.get_error)() };
         if error != 0 {
@@ -352,9 +405,47 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// The buffer's picture, for the window.
+    /// The buffer's picture, for the window: the front buffer, resolved at the swap.
     pub fn texture(&self, buffer: usize) -> u32 {
         self.buffers[buffer].texture
+    }
+
+    /// Where 3D drawn on a buffer goes: its multisampled copy when anti-aliasing is on, which
+    /// first takes the buffer's picture when that is newer (2D written since).
+    fn drawing(&mut self, buffer: usize) -> u32 {
+        let plain = self.buffers[buffer].framebuffer;
+        let Some(card) = recomp_msaa::card() else { return plain };
+        let shape = recomp_msaa::Shape { width: self.width, height: self.height, count: self.samples, far: 0.0 };
+        // The two buffers share one depth buffer, as they do without anti-aliasing.
+        let shared = self.msaa[1 - buffer].depth();
+        let drawing = self.msaa[buffer].drawing(card, shape, plain, shared);
+        if drawing.start_from_texture {
+            self.aim(drawing.framebuffer, self.width, self.height);
+            unsafe { (self.gl.disable)(gl::BLEND) };
+            self.cover.draw(self.gl, self.buffers[buffer].texture, false);
+        }
+        drawing.framebuffer
+    }
+
+    /// Brings a buffer's own picture up to date with what was drawn into its samples, before it
+    /// is read or written another way.
+    pub fn resolve(&mut self, buffer: usize) {
+        if let Some(card) = recomp_msaa::card() {
+            self.msaa[buffer].resolve(card, self.buffers[buffer].framebuffer, self.width, self.height);
+        }
+    }
+
+    /// Changes the samples per pixel (the anti-aliasing hotkey): both buffers keep their
+    /// pictures, and get new samples at their next draw. The caller has drawn what was queued.
+    pub fn set_samples(&mut self, samples: i32) {
+        if let Some(card) = recomp_msaa::card() {
+            // The buffer that borrows the other's depth goes first.
+            let order = if self.msaa[0].borrows_depth() { [0, 1] } else { [1, 0] };
+            for buffer in order {
+                self.msaa[buffer].clear(card, self.buffers[buffer].framebuffer, self.width, self.height);
+            }
+        }
+        self.samples = samples;
     }
 
     /// Draws to all of a buffer.
@@ -383,6 +474,32 @@ impl Gpu {
         [0, 0, self.width, self.height]
     }
 
+    /// The game's 640 columns of a buffer: all of it at 4:3.
+    fn middle(&self) -> [i32; 4] {
+        [self.margin, 0, self.width - 2 * self.margin, self.height]
+    }
+
+    /// Blackens a buffer left and right of the game's 640 columns.
+    pub fn clear_margins(&mut self, buffer: usize) {
+        let gl = self.gl;
+        let margin = self.margin;
+        let right = self.width - margin;
+        // Over the buffer's own picture, as `write_flat`: the next 3D starts its samples from it.
+        self.resolve(buffer);
+        self.msaa[buffer].written();
+        self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
+        unsafe {
+            (gl.enable)(gl::SCISSOR_TEST);
+            (gl.color_mask)(1, 1, 1, 1);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            for [x, width] in [[0, margin], [right, self.width - right]] {
+                (gl.scissor)(x, 0, width, self.height);
+                (gl.clear)(gl::COLOR_BUFFER_BIT);
+            }
+            (gl.disable)(gl::SCISSOR_TEST);
+        }
+    }
+
     /// The card's copy of a decoded texture, made the first time it's drawn.
     fn upload(&mut self, texture: &Arc<Texture>) -> u32 {
         let key = Arc::as_ptr(texture) as usize;
@@ -404,7 +521,7 @@ impl Gpu {
             // user's recording); picked at the full size it came out crisp
             // and blotchy. OpenGL, like the Voodoo, takes the steeper of the
             // two screen directions, so slopes blur along their length.
-            (gl.tex_parameter_float)(gl::TEXTURE_2D, gl::TEXTURE_LOD_BIAS, (self.scale as f32).log2());
+            (gl.tex_parameter_float)(gl::TEXTURE_2D, gl::TEXTURE_LOD_BIAS, self.unit.log2());
         }
         self.textures.insert(key, (Arc::clone(texture), name));
         name
@@ -426,9 +543,9 @@ impl Gpu {
     fn apply(&mut self, pipeline: &Pipeline, texture: Option<&Arc<Texture>>) {
         const DEPTH_DISABLED: u32 = 0;
         let name = texture.map(|texture| self.upload(texture));
-        let (gl, uniforms, scale) = (self.gl, &self.uniforms, self.scale);
+        let (gl, uniforms) = (self.gl, &self.uniforms);
         unsafe {
-            let [left, top, right, bottom] = pipeline.clip.map(|edge| edge.max(0) * scale);
+            let [left, top, right, bottom] = scissor(pipeline.clip, self.across, self.unit);
             (gl.enable)(gl::SCISSOR_TEST);
             (gl.scissor)(left, top, (right - left).max(0), (bottom - top).max(0));
             let write = pipeline.color_write as u8;
@@ -511,7 +628,8 @@ impl Gpu {
             return;
         }
         let gl = self.gl;
-        self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
+        let framebuffer = self.drawing(buffer);
+        self.aim(framebuffer, self.width, self.height);
         unsafe {
             (gl.use_program)(self.program);
             (gl.bind_vertex_array)(self.array);
@@ -529,7 +647,8 @@ impl Gpu {
     /// Clears a buffer's colour, as 0xRRGGBB, its depth, as `1/w`, or both.
     pub fn clear(&mut self, buffer: usize, color: Option<u32>, depth: Option<f32>) {
         let gl = self.gl;
-        self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
+        let framebuffer = self.drawing(buffer);
+        self.aim(framebuffer, self.width, self.height);
         let mut what = 0;
         unsafe {
             (gl.disable)(gl::SCISSOR_TEST);
@@ -557,14 +676,28 @@ impl Gpu {
     /// a few strips of HUD, and sending all 640x480 several times a frame,
     /// into one texture the card was still reading, made the driver wait.
     /// Each write takes the next of `FLAT_TEXTURES` textures for that reason.
-    pub fn write_flat(&mut self, buffer: usize, pixels: &[u16], blend: [u32; 2]) {
+    /// `side` shifts it by the margin out to one side (`wide_hud`).
+    pub fn write_flat(&mut self, buffer: usize, pixels: &[u16], blend: [u32; 2], side: Side) {
         let width = GAME_WIDTH as usize;
         let written = |row: &[u16]| row.iter().any(|&pixel| pixel != FLAT_UNWRITTEN);
         let Some(first) = pixels.chunks(width).position(written) else { return };
         let last = pixels.chunks(width).rposition(written).unwrap_or(first);
         let rows = (last - first + 1) as i32;
         let gl = self.gl;
+        // Over the buffer's own picture, which the next 3D starts its samples from.
+        self.resolve(buffer);
+        self.msaa[buffer].written();
         self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
+        // Over the game's columns only, in the middle of a wider canvas, or
+        // as wide shifted out to an edge; all of the buffer at 4:3.
+        let [x, y, area_width, area_height] = self.middle();
+        let x = match side {
+            Side::Left => 0,
+            Side::Middle => x,
+            Side::Right => 2 * x,
+        };
+        let area = [x, y, area_width, area_height];
+        unsafe { (gl.viewport)(x, y, area_width, area_height) };
         self.next_flat = (self.next_flat + 1) % FLAT_TEXTURES;
         let texture = self.flat[self.next_flat];
         unsafe {
@@ -579,15 +712,16 @@ impl Gpu {
             }
         }
         // The buffer's rows run as the game's do, so the rows sent are the
-        // rows drawn, `scale` buffer rows to each.
-        self.cover.draw_rows(gl, texture, Some([first as i32 * self.scale, rows * self.scale]));
+        // rows drawn, `unit` buffer rows to each.
+        self.cover.draw_rows(gl, texture, area, buffer_rows(first as i32, rows, area_height));
         unsafe { (gl.disable)(gl::BLEND) };
     }
 
     /// Reads a buffer back at the game's size, for a frame buffer lock that reads.
     pub fn read_flat(&mut self, buffer: usize, pixels: &mut [u16]) {
         let small = [0, 0, GAME_WIDTH as i32, GAME_HEIGHT as i32];
-        self.copy(self.buffers[buffer].framebuffer, self.whole(), self.small.framebuffer, small);
+        self.resolve(buffer);
+        self.copy(self.buffers[buffer].framebuffer, self.middle(), self.small.framebuffer, small);
         unsafe {
             (self.gl.bind_framebuffer)(gl::READ_FRAMEBUFFER, self.small.framebuffer);
             (self.gl.read_pixels)(0, 0, small[2], small[3], gl::RGB, gl::UNSIGNED_SHORT_5_6_5, pixels.as_mut_ptr() as *mut c_void);
@@ -607,11 +741,13 @@ impl Gpu {
     /// Keeps an area of a buffer, in its pixels, from before the pointer is drawn there.
     pub fn keep_under_pointer(&mut self, buffer: usize, area: [i32; 4]) {
         let [_, _, width, height] = area;
+        self.resolve(buffer);
         self.copy(self.buffers[buffer].framebuffer, area, self.pointer.framebuffer, [0, 0, width, height]);
     }
 
     /// Makes the scene from a buffer, with the kept area put back over the pointer.
     pub fn keep_scene(&mut self, buffer: usize, under_pointer: Option<[i32; 4]>) {
+        self.resolve(buffer);
         self.copy(self.buffers[buffer].framebuffer, self.whole(), self.scene.framebuffer, self.whole());
         if let Some(area) = under_pointer {
             let [_, _, width, height] = area;
@@ -621,6 +757,57 @@ impl Gpu {
 
     /// Starts a buffer from the scene.
     pub fn restore_scene(&mut self, buffer: usize) {
+        // The whole picture is replaced: what the samples held is dropped.
         self.copy(self.scene.framebuffer, self.whole(), self.buffers[buffer].framebuffer, self.whole());
+        self.msaa[buffer].written();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_scales_give_what_they_gave() {
+        assert_eq!(scissor([0, 0, 640, 480], 3.0, 3.0), [0, 0, 1920, 1440]);
+        assert_eq!(buffer_rows(10, 5, 1440), [30, 15]);
+    }
+
+    #[test]
+    fn standard_heights_cover_each_row_once() {
+        // 1080 high, 2.25 rows to a game row: the rows of two writes, one
+        // under the other, meet with no gap and no overlap.
+        let [a, a_count] = buffer_rows(0, 7, 1080);
+        let [b, b_count] = buffer_rows(7, 9, 1080);
+        assert_eq!((a, a + a_count), (0, b));
+        assert_eq!(b + b_count, buffer_rows(0, 16, 1080)[1]);
+        let [_, all] = buffer_rows(0, 480, 1080);
+        assert_eq!(all, 1080);
+        // 1920x1080 at 16:9: 854 game pixels across.
+        assert_eq!(scissor([0, 0, 854, 480], 1920.0 / 854.0, 2.25), [0, 0, 1920, 1080]);
+    }
+
+    #[test]
+    fn a_writes_rows_show_only_its_own_texels() {
+        // Every buffer row a write of one game row draws shows that row in
+        // the cover's shader, and no other buffer row does: the row beside
+        // a write is a stale one. At 1080, rows 67, 112 and 985 have their
+        // middles on a game row's edge (the user's thin lines, 2026-12-13
+        // and 2026-12-14); they go to the row below the edge, 30, 50, 438.
+        for height in [480, 600, 720, 768, 800, 900, 960, 1050, 1080, 1200, 1440, 1536, 1600, 2160, 2880] {
+            for row in 0..GAME_HEIGHT as i32 {
+                let [start, count] = buffer_rows(row, 1, height);
+                assert!(count >= 1, "{height}: game row {row} gets no buffer row");
+                for at in (start - 1..=start + count).filter(|at| (0..height).contains(at)) {
+                    let inside = (start..start + count).contains(&at);
+                    let shown = gl::texel_of(at, GAME_HEIGHT as i32, height);
+                    assert_eq!(shown == row, inside, "{height}: buffer row {at}, game row {row}");
+                }
+            }
+        }
+        for (at, row) in [(67, 30), (112, 50), (985, 438)] {
+            assert_eq!(gl::texel_of(at, GAME_HEIGHT as i32, 1080), row);
+            assert_eq!(buffer_rows(row, 1, 1080)[0], at);
+        }
     }
 }

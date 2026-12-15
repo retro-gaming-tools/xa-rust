@@ -4,14 +4,25 @@
 //! 8x8 font, works with the mouse, the keyboard and a controller, and keeps the
 //! choices for next time.
 
-use crate::host::{disc, hotkeys};
+use crate::host::{aspect, disc, hotkeys};
 use crate::host::video::{symbol, Event};
 use crate::loader::{self, Game, Settings};
 use crate::sys;
+// Where settings and files go is the host crate's, the same code in every runtime.
+pub(crate) use recomp_host::settings::{files_folder, program_folder, program_name, xdg_on};
+use recomp_host::settings::{settings_beside_program, with_setting, OLD_SETTINGS_FILE, SETTINGS_HEADER, SETTINGS_OWNER, USER_SETTINGS_FILE, XDG_OFFERED};
+#[cfg(test)]
+use recomp_host::settings::settings_file;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::Mutex;
 
 mod message;
+// The bitmap fonts and the tab bar's behaviour are the host crate's, the same in every port.
+use recomp_host::font;
+use recomp_host::tabs::{self, Tab};
+
+/// Where the tab bar sits: 4 pixels under the header's plate.
+const BAR_TOP: f32 = PLATE[1] + PLATE[3] + 4.0;
 
 type Pointer = *mut c_void;
 
@@ -70,37 +81,11 @@ fn window_scale(usable: Option<(c_int, c_int)>) -> c_int {
         _ => FALLBACK_WINDOW_SCALE,
     }
 }
-/// The game's path is written at 3/4 size, so a long one fits on two lines. At the
-/// window's scale of 4, that's still whole pixels.
+/// The small font is 3/4 as wide as the normal one (6 pixels against 8), so the game's path
+/// fits on two lines.
 const SMALL: f32 = 0.75;
 const SMALL_LONGEST: usize = ((WIDTH - 2.0 * MARGIN - 8.0) / (CHARACTER * SMALL)) as usize;
 const FRAME_MILLISECONDS: u32 = 16;
-const FIRST_SCALE: u32 = 1;
-const LAST_SCALE: u32 = 6;
-/// An organisation name for the settings folder, shared by every recompiled game.
-const SETTINGS_OWNER: &str = "Recompiled Games";
-const USER_SETTINGS_FILE: &str = "launcher.ini";
-/// The shared name earlier builds kept beside the program; read only when the program's own
-/// file isn't there yet, so its settings carry over.
-const OLD_SETTINGS_FILE: &str = "settings.ini";
-
-/// The started program's name without its extension (`z-rust`), so that two ports' programs
-/// in one folder keep their own settings and logs. Inside an AppImage this is the program in
-/// the mount, whose name stays the same from one release to the next.
-pub(crate) fn program_name() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|program| program.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "recomp".to_string())
-}
-
-/// The settings file beside the program: `<program>.settings.ini`.
-fn settings_file() -> String {
-    format!("{}.settings.ini", program_name())
-}
-/// Marks a settings file as the launcher's, so a game's own file of that name is never overwritten.
-const SETTINGS_HEADER: &str = "; Launcher settings for this recompiled game\n";
 
 pub enum Outcome {
     Start(Settings),
@@ -196,7 +181,15 @@ pub(crate) fn note(text: &str) {
 
 fn note_settings(game: &Game, settings: &Settings) {
     let renderer = game.renderers.get(settings.renderer).map_or("the game's only one", |(_, label)| *label);
-    note(&format!("game {:?}, renderer {renderer}, scale {}, fullscreen {}, vsync {}, 3D on the processor {}", settings.folder, settings.scale, settings.fullscreen, settings.vsync, settings.processor));
+    note(&format!(
+        "game {:?}, renderer {renderer}, 3D height {}, aspect {}, fullscreen {}, vsync {}, 3D on the processor {}",
+        settings.folder,
+        settings.height,
+        aspect::NAMES.get(settings.aspect).copied().unwrap_or("?"),
+        settings.fullscreen,
+        settings.vsync,
+        settings.processor
+    ));
 }
 
 /// Why SDL couldn't do what was asked.
@@ -213,15 +206,22 @@ fn sdl_error() -> String {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Row {
-    /// Shows the game's folder or disc image, and picks a folder.
+    /// Picks a folder in a folder dialog. The folder itself is shown above the rows, which
+    /// is information and no row.
     Folder,
     /// Picks a disc image, or a folder by a file in it.
     File,
     /// Picks Extreme Assault's German 3dfx patch, for a German disc without Glide.
     Patch,
+    /// The 3D's size and with it its shape (`host::aspect::choices`): the
+    /// display's own first, then every standard size of 4:3 to 21:9; Glide only.
     Scale,
+    /// Anti-aliasing of Glide on the graphics card (`recomp_msaa`): Off, 2x, 4x, 8x.
+    Msaa,
     Display,
     Renderer,
+    /// Whether each picture waits for the display's refresh. The F7 hotkey changes it in play.
+    Vsync,
     Language,
     Switch(usize),
     Mod(usize),
@@ -230,12 +230,11 @@ enum Row {
     Files,
     /// Whether later starts go straight into the game. Offered once the game folder checks out.
     SkipLauncher,
-    /// Opens the page where the port's own keys are chosen.
-    Hotkeys,
-    /// Opens the page of settings most players should leave alone.
-    Advanced,
-    /// Leaves that page.
-    Back,
+    /// One of the port's own keys, on the Hotkeys tab: Enter waits for the next key.
+    Hotkey(usize),
+    /// Puts every hotkey back to its default.
+    HotkeysReset,
+    /// Start and Quit are in the footer of every tab, after the tab's rows.
     Start,
     Quit,
 }
@@ -319,9 +318,9 @@ fn unpack_progress<'a>(sdl: &'a Sdl, game: &'a Game) -> impl FnMut(u64, u64) + '
             (sdl.clear)(sdl.renderer);
         }
         let title = game.title.to_uppercase();
-        sdl.write((WIDTH - title.len() as f32 * CHARACTER) / 2.0, 12.0, &title, VALUE);
+        sdl.write((WIDTH - title.len() as f32 * CHARACTER) / 2.0, TITLE_TOP, &title, VALUE);
         let text = format!("Unpacking the disc: {percent}%");
-        sdl.write((WIDTH - text.len() as f32 * CHARACTER) / 2.0, HEIGHT / 2.0 - 12.0, &text, TEXT);
+        sdl.write((WIDTH - text.len() as f32 * CHARACTER) / 2.0, HEIGHT / 2.0 - 22.0, &text, TEXT);
         let bar = [MARGIN, HEIGHT / 2.0 + 4.0, WIDTH - 2.0 * MARGIN, 10.0];
         sdl.rect(bar, PANEL, true);
         sdl.rect([bar[0], bar[1], bar[2] * percent as f32 / 100.0, bar[3]], BORDER, true);
@@ -389,8 +388,9 @@ struct Sdl {
     set_color: unsafe extern "C" fn(Pointer, u8, u8, u8, u8) -> bool,
     clear: unsafe extern "C" fn(Pointer) -> bool,
     fill_rect: unsafe extern "C" fn(Pointer, *const f32) -> bool,
+    /// Many filled rectangles at once, which is how text is drawn (`font`).
+    fill_rects: unsafe extern "C" fn(Pointer, *const [f32; 4], c_int) -> bool,
     outline: unsafe extern "C" fn(Pointer, *const f32) -> bool,
-    text: unsafe extern "C" fn(Pointer, f32, f32, *const c_char) -> bool,
     present: unsafe extern "C" fn(Pointer) -> bool,
     poll: unsafe extern "C" fn(*mut Event) -> bool,
     convert: unsafe extern "C" fn(Pointer, *mut Event) -> bool,
@@ -398,7 +398,6 @@ struct Sdl {
     /// their count, where to start, and whether several files may be picked.
     pick_file: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int), *mut c_void, Pointer, *const c_void, c_int, *const c_char, bool),
     pick_folder: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int), *mut c_void, Pointer, *const c_char, bool),
-    set_scale: unsafe extern "C" fn(Pointer, f32, f32) -> bool,
     open_gamepad: unsafe extern "C" fn(u32) -> Pointer,
     delay: unsafe extern "C" fn(u32),
     destroy_renderer: unsafe extern "C" fn(Pointer),
@@ -428,6 +427,10 @@ impl Sdl {
             let usable_bounds: unsafe extern "C" fn(u32, *mut [c_int; 4]) -> bool = symbol(library, "SDL_GetDisplayUsableBounds");
             let mut bounds = [0; 4];
             let usable = usable_bounds(primary(), &mut bounds).then_some((bounds[2], bounds[3]));
+            // The display's size, for *Auto*'s width and the display's own height
+            // on the *3D resolution* row.
+            let current_mode: unsafe extern "C" fn(u32) -> *const super::video::DisplayMode = symbol(library, "SDL_GetCurrentDisplayMode");
+            aspect::set_display(current_mode(primary()).as_ref().map(|mode| mode.size()));
             let scale = window_scale(usable);
             let window = create_window(title.as_ptr(), WIDTH as c_int * scale, HEIGHT as c_int * scale, WINDOW_RESIZABLE);
             if window.is_null() {
@@ -454,14 +457,13 @@ impl Sdl {
                 set_color: symbol(library, "SDL_SetRenderDrawColor"),
                 clear: symbol(library, "SDL_RenderClear"),
                 fill_rect: symbol(library, "SDL_RenderFillRect"),
+                fill_rects: symbol(library, "SDL_RenderFillRects"),
                 outline: symbol(library, "SDL_RenderRect"),
-                text: symbol(library, "SDL_RenderDebugText"),
                 present: symbol(library, "SDL_RenderPresent"),
                 poll: symbol(library, "SDL_PollEvent"),
                 convert: symbol(library, "SDL_ConvertEventToRenderCoordinates"),
                 pick_file: symbol(library, "SDL_ShowOpenFileDialog"),
                 pick_folder: symbol(library, "SDL_ShowOpenFolderDialog"),
-                set_scale: symbol(library, "SDL_SetRenderScale"),
                 open_gamepad: symbol(library, "SDL_OpenGamepad"),
                 delay: symbol(library, "SDL_Delay"),
                 destroy_renderer: symbol(library, "SDL_DestroyRenderer"),
@@ -488,33 +490,40 @@ impl Sdl {
         }
     }
 
-    fn write(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
-        self.color(colour);
-        // The built-in font has only ASCII.
-        let plain: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' }).collect();
-        let text = CString::new(plain).unwrap();
-        unsafe { (self.text)(self.renderer, x, y, text.as_ptr()) };
-    }
-
-    /// Writes at 3/4 size, at a place on the usual 320x240 screen.
-    fn write_small(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
-        unsafe { (self.set_scale)(self.renderer, SMALL, SMALL) };
-        self.write(x / SMALL, y / SMALL, text, colour);
-        unsafe { (self.set_scale)(self.renderer, 1.0, 1.0) };
-    }
-
-    /// A line of a row: at full size, at 3/4 when only that holds it whole, and of a still
-    /// longer one its end.
-    fn write_whole(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
-        if text.chars().count() <= LONGEST_TEXT {
-            self.write(x, y, text, colour);
-        } else {
-            self.write_small(x, y + 1.0, &shorten_to(text, SMALL_LONGEST), colour);
+    /// Writes at the top left (`x`, `y`) of the first character, in a font: 16 rows for the
+    /// normal size, 12 for the small one. Characters the font hasn't got come out as `?`.
+    fn write_in(&self, font: &font::Font, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
+        let rectangles = font.rectangles(x, y, text);
+        if rectangles.is_empty() {
+            return;
         }
+        self.color(colour);
+        unsafe { (self.fill_rects)(self.renderer, rectangles.as_ptr(), rectangles.len() as c_int) };
     }
 
+    fn write(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
+        self.write_in(&font::NORMAL, x, y, text, colour);
+    }
+
+    /// Writes in the small font: 6 pixels wide, 12 rows.
+    fn write_small(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
+        self.write_in(&font::SMALL, x, y, text, colour);
+    }
+
+    /// A line of the folder's state, in the small font (user, 2026-12-11: the usual size was
+    /// too big); of one longer than fits, its end.
+    fn write_whole(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
+        self.write_small(x, y, &shorten_to(text, SMALL_LONGEST), colour);
+    }
+
+    /// A row's text, which is smaller than the title's and the buttons'.
+    fn write_row(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
+        self.write_in(&font::ROW, x, y, text, colour);
+    }
+
+    /// A row's value, against its right edge.
     fn write_right(&self, y: f32, text: &str, colour: (u8, u8, u8)) {
-        self.write(WIDTH - MARGIN - 4.0 - text.len() as f32 * CHARACTER, y, text, colour);
+        self.write_row(WIDTH - MARGIN - 4.0 - font::ROW.text_width(text), y, text, colour);
     }
 
     fn close(self) {
@@ -537,12 +546,23 @@ const GOOD: (u8, u8, u8) = (120, 230, 150);
 const BAD: (u8, u8, u8) = (235, 50, 40);
 const DIM: (u8, u8, u8) = (95, 130, 110);
 const SCANLINE: (u8, u8, u8) = (5, 15, 11);
+/// The folder's information on the main tab, which is no button and so has no border.
+const INFO: (u8, u8, u8) = (11, 28, 21);
 const STEEL_LIGHT: (u8, u8, u8) = (170, 180, 190);
 const STEEL: (u8, u8, u8) = (95, 105, 118);
 const STEEL_DARK: (u8, u8, u8) = (40, 46, 56);
 const ACCENT: (u8, u8, u8) = (220, 30, 25);
 /// The frame's width around the screen.
 const FRAME: f32 = 5.0;
+/// The plate the title sits on: as wide as the rows below it, and 2 pixels clear of the steel
+/// frame (user, 2026-12-12: "a plate for the name and version of the game, like Z and
+/// Incubation", its width aligned with the rows).
+const PLATE: [f32; 4] = [MARGIN, FRAME + 2.0, WIDTH - 2.0 * MARGIN, 20.0];
+/// The title's top: its letters, 16 rows, centred on the plate, with the chevrons beside it
+/// centred on the same line.
+const TITLE_TOP: f32 = PLATE[1] + 2.0;
+/// The chevrons sit this far inside the plate's ends.
+const CHEVRON_INSET: f32 = 2.0;
 
 /// The steel frame, its rivets, the screen's scanlines and the red marks
 /// beside the title, under everything else.
@@ -564,13 +584,20 @@ fn draw_frame(sdl: &Sdl) {
     for (x, y) in [(1.5, 1.5), (WIDTH - 3.5, 1.5), (1.5, HEIGHT - 3.5), (WIDTH - 3.5, HEIGHT - 3.5)] {
         sdl.rect([x, y, 2.0, 2.0], STEEL_LIGHT, true);
     }
-    // Red chevrons pointing in at the title, each a stack of bars.
+    // The title's plate: a panel in a steel rim, lit at the top and left.
+    let [x, y, w, h] = PLATE;
+    sdl.rect(PLATE, PANEL, true);
+    sdl.rect([x, y, w, 1.0], STEEL_LIGHT, true);
+    sdl.rect([x, y, 1.0, h], STEEL_LIGHT, true);
+    sdl.rect([x, y + h - 1.0, w, 1.0], STEEL_DARK, true);
+    sdl.rect([x + w - 1.0, y, 1.0, h], STEEL_DARK, true);
+    // Red chevrons inside its ends pointing in at the title, each a stack of bars.
     for row in 0..7 {
         // 0 at the top and bottom bars, 3 at the middle one.
         let reach = 3.0 - (row as f32 - 3.0).abs();
-        let y = 9.0 + row as f32 * 2.0;
-        sdl.rect([MARGIN + reach, y, 3.0, 2.0], ACCENT, true);
-        sdl.rect([WIDTH - MARGIN - 3.0 - reach, y, 3.0, 2.0], ACCENT, true);
+        let y = TITLE_TOP + 1.0 + row as f32 * 2.0;
+        sdl.rect([x + CHEVRON_INSET + reach, y, 3.0, 2.0], ACCENT, true);
+        sdl.rect([x + w - CHEVRON_INSET - 3.0 - reach, y, 3.0, 2.0], ACCENT, true);
     }
 }
 
@@ -625,11 +652,16 @@ fn message_backdrop(sdl: &Sdl, game: &Game) {
         (sdl.clear)(sdl.renderer);
     }
     draw_frame(sdl);
+    draw_title(sdl, game);
+}
+
+/// The line reads `TITLE - RUST - version` in every port.
+fn draw_title(sdl: &Sdl, game: &Game) {
     let title = game.title.to_uppercase();
     let rest = format!(" - RUST - {}", game.version);
-    let left = (WIDTH - (title.len() + rest.len()) as f32 * CHARACTER) / 2.0;
-    sdl.write(left, 12.0, &title, VALUE);
-    sdl.write(left + title.len() as f32 * CHARACTER, 12.0, &rest, DIM);
+    let left = (WIDTH - (title.chars().count() + rest.chars().count()) as f32 * CHARACTER) / 2.0;
+    sdl.write(left, TITLE_TOP, &title, VALUE);
+    sdl.write(left + title.chars().count() as f32 * CHARACTER, TITLE_TOP, &rest, DIM);
 }
 
 /// and its panel and buttons.
@@ -692,9 +724,12 @@ fn case_duplicates(folder: &str) -> usize {
     count
 }
 
-/// A warning about the folder, in two short lines, when files of a patch sit beside the ones it
-/// was meant to replace.
-fn folder_warning(folder: &str) -> Option<[String; 2]> {
+/// A warning about the folder or disc image, in two short lines: a release nobody tried (as
+/// Z's), or else files of a patch beside the ones it was meant to replace.
+fn folder_warning(game: &Game, folder: &str) -> Option<[String; 2]> {
+    if loader::untested_in(game, folder) {
+        return Some(["Untested release: it may not work".to_string(), "Please report how it goes on GitHub".to_string()]);
+    }
     match case_duplicates(folder) {
         0 => None,
         1 => Some(["Warning: 1 file is there twice".to_string(), "Patch not copied over the old one?".to_string()]),
@@ -708,109 +743,19 @@ fn absolute(folder: &str) -> String {
     full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full)
 }
 
-/// The folder of the program the player started. An AppImage's program sits in a read-only
-/// mount, so for one it's the folder holding the AppImage file.
-pub(crate) fn program_folder() -> Option<std::path::PathBuf> {
-    #[cfg(test)]
-    if let Some(folder) = TEST_PROGRAM_FOLDER.with(|folder| folder.borrow().clone()) {
-        return Some(folder);
-    }
-    let program = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok())?;
-    program.parent().map(|folder| folder.to_path_buf())
-}
-
-/// The XDG folders for settings and for data (`recomp.log`, unpacked discs), when the player
-/// chose them; `None` keeps everything beside the program (the portable default).
-static XDG: Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = Mutex::new(None);
-
-fn xdg() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    XDG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
-}
-
-/// Whether the launcher offers the choice of where files go: only Linux has XDG folders.
-const XDG_OFFERED: bool = cfg!(target_os = "linux");
-
-/// The XDG base folder from `variable`, or `fallback` under the home folder, as the spec says:
-/// a relative path in the variable is ignored.
-fn xdg_base(variable: &str, fallback: &str) -> Option<std::path::PathBuf> {
-    let set = std::env::var_os(variable).map(std::path::PathBuf::from).filter(|path| path.is_absolute());
-    set.or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(fallback)))
-}
-
-/// `$XDG_CONFIG_HOME/<game>-rust` and `$XDG_DATA_HOME/<game>-rust`, on Linux.
-fn xdg_paths(game: &Game) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    if !XDG_OFFERED {
-        return None;
-    }
-    let name = format!("{}-rust", game.title.to_lowercase().replace(' ', "-"));
-    Some((xdg_base("XDG_CONFIG_HOME", ".config")?.join(&name), xdg_base("XDG_DATA_HOME", ".local/share")?.join(&name)))
-}
-
-/// Linux only: the launcher's "Files kept" row, or `--xdg`, keeps the settings in
-/// `$XDG_CONFIG_HOME/<game>-rust` and the data in `$XDG_DATA_HOME/<game>-rust`, for an
-/// AppImage kept in a shared folder such as an AppImage manager's. Our `settings.ini` in
-/// that settings folder is what keeps the choice for later starts. Called once at the
-/// start, before anything is written.
+/// Where settings and files go is the host crate's (`recomp_host::settings`); these two only
+/// log what it says. Called once at the start, before anything is written.
 pub(crate) fn choose_folders(game: &Game, arguments: &[String]) {
-    let asked = arguments.iter().any(|argument| argument.eq_ignore_ascii_case("--xdg"));
-    let Some((config, _)) = xdg_paths(game) else { return };
-    let chosen = [settings_file(), OLD_SETTINGS_FILE.to_string()]
-        .iter()
-        .any(|name| std::fs::read_to_string(config.join(name)).is_ok_and(|text| text.starts_with(SETTINGS_HEADER)));
-    if asked || chosen {
-        set_xdg(game, true);
+    if let Err(problem) = recomp_host::settings::choose_folders(game.title, arguments) {
+        note(&problem);
     }
 }
 
-/// Switches between the XDG folders and the program's. The XDG ones are made, and a
-/// `settings.ini` with only the header marks the choice until the settings are saved there.
-/// Switching back removes that `settings.ini` and the folder if it's then empty; the data
-/// folder, with any unpacked discs, is left alone.
+/// Switches between the XDG folders and the program's (see `recomp_host::settings::set_xdg`).
 fn set_xdg(game: &Game, on: bool) {
-    let Some((config, data)) = xdg_paths(game) else { return };
-    let marker = config.join(settings_file());
-    if on {
-        let made = std::fs::create_dir_all(&config).is_ok() && std::fs::create_dir_all(&data).is_ok();
-        if made && (marker.exists() || std::fs::write(&marker, SETTINGS_HEADER).is_ok()) {
-            *XDG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((config, data));
-        } else {
-            note(&format!("couldn't make {} and {}: files stay beside the program", config.display(), data.display()));
-        }
-    } else {
-        *XDG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        for marker in [marker, config.join(OLD_SETTINGS_FILE)] {
-            if std::fs::read_to_string(&marker).is_ok_and(|text| text.starts_with(SETTINGS_HEADER)) {
-                let _ = std::fs::remove_file(&marker);
-            }
-        }
-        let _ = std::fs::remove_dir(&config);
+    if let Err(problem) = recomp_host::settings::set_xdg(game.title, on) {
+        note(&problem);
     }
-}
-
-/// Whether the XDG folders are in use.
-pub(crate) fn xdg_on() -> bool {
-    xdg().is_some()
-}
-
-/// Where the port's own files go: `recomp.log` and unpacked or copied discs. Beside the
-/// program, or the XDG data folder.
-pub(crate) fn files_folder() -> Option<std::path::PathBuf> {
-    match xdg() {
-        Some((_, data)) => Some(data),
-        None => program_folder(),
-    }
-}
-
-/// Where the settings go: beside the program (or in the XDG settings folder),
-/// unless a game's own file of that name is there.
-fn settings_beside_program() -> Option<std::path::PathBuf> {
-    let folder = match xdg() {
-        Some((config, _)) => config,
-        None => program_folder()?,
-    };
-    let path = folder.join(settings_file());
-    let ours = std::fs::read_to_string(&path).map_or(!path.exists(), |text| text.starts_with(SETTINGS_HEADER));
-    ours.then_some(path)
 }
 
 /// The saved settings beside the program (or in the XDG settings folder): the program's own
@@ -862,21 +807,6 @@ pub(crate) fn settings_folder(game: &Game) -> Option<std::path::PathBuf> {
     Some(settings_path(game)?.parent()?.to_path_buf())
 }
 
-/// `text` (a settings file) with `KEY=VALUE` in place of that key's line, or
-/// added at the end.
-fn with_setting(text: &str, key: &str, value: &str) -> String {
-    let line = format!("{key}={value}");
-    let mut found = false;
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|old| if old.split_once('=').is_some_and(|(name, _)| name.trim() == key) { found = true; line.clone() } else { old.to_string() })
-        .collect();
-    if !found {
-        lines.push(line);
-    }
-    lines.join("\n") + "\n"
-}
-
 /// Keeps a choice made in the game for the next start: in the settings file
 /// the launcher reads, beside the program or in SDL's settings folder,
 /// wherever the last start's settings are.
@@ -892,15 +822,26 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
     let arguments_gave_renderer = std::env::args().any(|argument| argument.starts_with("--renderer="));
     let arguments_gave_language = std::env::args().any(|argument| argument.starts_with("--language="));
     let arguments_gave_vsync = std::env::args().any(|argument| argument.starts_with("--vsync="));
+    let arguments_gave_aspect = std::env::args().any(|argument| argument.starts_with("--aspect="));
+    let arguments_gave_msaa = std::env::args().any(|argument| argument.starts_with("--msaa="));
     let beside = read_beside_program(game);
     let Some(text) = beside.or_else(|| settings_path(game).and_then(|path| std::fs::read_to_string(path).ok())) else { return };
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key.trim() {
             "folder" if !arguments_gave_folder && !value.trim().is_empty() => settings.folder = value.trim().to_string(),
-            "scale" => settings.scale = value.trim().parse().unwrap_or(settings.scale).clamp(FIRST_SCALE, LAST_SCALE),
+            // `scale=N`, 480·N high, is how 0.62-beta and earlier saved it.
+            "scale" => settings.height = value.trim().parse::<usize>().map_or(settings.height, |scale| (480 * scale).clamp(aspect::LOWEST, aspect::HIGHEST)),
+            // 0, `aspect::DISPLAY_HEIGHT`, is the display's own.
+            "height" => {
+                settings.height = value.trim().parse::<usize>().map_or(settings.height, |height| {
+                    if height == aspect::DISPLAY_HEIGHT { height } else { height.clamp(aspect::LOWEST, aspect::HIGHEST) }
+                })
+            }
+            "aspect" if !arguments_gave_aspect => settings.aspect = aspect::index_of(value).unwrap_or(settings.aspect),
             "fullscreen" => settings.fullscreen = value.trim() == "1",
             "vsync" if !arguments_gave_vsync => settings.vsync = value.trim() != "0",
+            "msaa" if !arguments_gave_msaa => settings.msaa = recomp_msaa::step(value.trim().parse().unwrap_or(settings.msaa)),
             "skip_launcher" => settings.skip_launcher = value.trim() == "1",
             name if hotkeys::read_setting(name, value) => {}
             "renderer" if !arguments_gave_renderer => settings.renderer = loader::find_choice(game.renderers, value.trim()).unwrap_or(settings.renderer),
@@ -924,7 +865,15 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
 }
 
 fn save(game: &Game, settings: &Settings) {
-    let mut text = format!("{SETTINGS_HEADER}folder={}\nscale={}\nfullscreen={}\nvsync={}\n", absolute(&settings.folder), settings.scale, settings.fullscreen as u8, settings.vsync as u8);
+    let aspect = aspect::NAMES.get(settings.aspect).copied().unwrap_or(aspect::NAMES[0]);
+    let mut text = format!(
+        "{SETTINGS_HEADER}folder={}\nheight={}\naspect={aspect}\nfullscreen={}\nvsync={}\nmsaa={}\n",
+        absolute(&settings.folder),
+        settings.height,
+        settings.fullscreen as u8,
+        settings.vsync as u8,
+        settings.msaa
+    );
     if let Some((_, label)) = game.renderers.get(settings.renderer) {
         text.push_str(&format!("renderer={label}\n"));
     }
@@ -954,50 +903,78 @@ fn save(game: &Game, settings: &Settings) {
     }
 }
 
-const FOLDER_TOP: f32 = 34.0;
-const FOLDER_HEIGHT: f32 = 46.0;
-const ROWS_TOP: f32 = 86.0;
+/// The folder's information on the main tab, which is no row: it can't be chosen.
+const INFO_TOP: f32 = BAR_TOP + 19.0;
+const INFO_HEIGHT: f32 = 51.0;
 const ROW_HEIGHT: f32 = 18.0;
 const ROW_GAP: f32 = 2.0;
-/// Where the rows must end, above the two hint lines.
-const ROWS_BOTTOM: f32 = HEIGHT - 30.0;
+/// Where a tab's rows start under the bar, and on the main tab under the folder's information.
+const ROWS_TOP: f32 = BAR_TOP + 19.0;
+const MAIN_ROWS_TOP: f32 = INFO_TOP + INFO_HEIGHT + 4.0;
+/// Start and Quit sit in a footer of their own on every tab.
+const FOOTER_TOP: f32 = 194.0;
+const FOOTER_HEIGHT: f32 = 16.0;
+const START_WIDTH: f32 = 188.0;
+const FOOTER_GAP: f32 = 8.0;
+/// Where the rows must end, above the footer.
+const ROWS_BOTTOM: f32 = FOOTER_TOP - 4.0;
 
-/// The rows of the first page, or of the advanced one. That page holds what
-/// the defaults get right for nearly everyone: the switches and mods marked
-/// `launcher-advanced`, and where files are kept. The first page offers it
-/// only if it has rows.
-fn rows(game: &Game, advanced: bool, folder: &str) -> Vec<Row> {
-    let mut more = Vec::new();
-    let mods = |on_advanced: bool| (0..game.mods.len()).filter(move |index| game.mods[*index].3 == on_advanced).map(Row::Mod);
-    let switches = |on_advanced: bool| (0..game.switches.len()).filter(move |index| switch_label(game, *index).1 == on_advanced).map(Row::Switch);
-    more.extend(switches(true));
-    more.extend(mods(true));
-    if XDG_OFFERED {
-        more.push(Row::Files);
-    }
-    if advanced {
-        more.push(Row::Back);
-        return more;
-    }
-    let mut rows = vec![Row::Folder, Row::File];
-    if patch_wanted(game, folder) {
-        rows.push(Row::Patch);
-    }
-    rows.extend([Row::Scale, Row::Display]);
-    // The renderer is on the first page (user, 2026-11-15: "put the renderer
-    // option back on the first page of the launcher").
-    if game.renderers.len() > 1 {
-        rows.push(Row::Renderer);
-    }
-    if game.languages.len() > 1 {
-        rows.push(Row::Language);
-    }
-    rows.extend(switches(false));
-    rows.extend(mods(false));
-    // Hotkeys sit on the first page, just above Advanced (user, 2026-11-26).
-    rows.extend([Row::SkipLauncher, Row::Hotkeys]);
-    if !more.is_empty() {
-        rows.push(Row::Advanced);
+/// The tabs this game has, in the bar's order. A tab with no rows isn't shown: the main one
+/// always has some, Graphics and Hotkeys always have, and Sound and Advanced only for a game
+/// whose switches, mods or files put rows there.
+fn tabs(game: &Game) -> Vec<Tab> {
+    let mut shown = vec![Tab::Main];
+    shown.extend([Tab::Graphics, Tab::Sound, Tab::Hotkeys, Tab::Advanced].into_iter().filter(|tab| rows(game, *tab, "").len() > FOOTER_ROWS));
+    shown
+}
+
+/// Start and Quit, the last rows of every tab.
+const FOOTER_ROWS: usize = 2;
+
+/// The rows of a tab, ending with Start and Quit. The defaults of the Advanced tab suit nearly
+/// everyone: the switches and mods marked `advanced:` or `launcher-advanced`, and where files
+/// are kept. Switches and mods marked `graphics:` or `sound:` are on those tabs.
+fn rows(game: &Game, tab: Tab, folder: &str) -> Vec<Row> {
+    let mods = |on: Tab| (0..game.mods.len()).filter(move |index| mod_label(game, *index).1 == on).map(Row::Mod);
+    let switches = |on: Tab| (0..game.switches.len()).filter(move |index| switch_label(game, *index).1 == on).map(Row::Switch);
+    let mut rows = Vec::new();
+    match tab {
+        Tab::Main => {
+            rows.extend([Row::Folder, Row::File]);
+            if patch_wanted(game, folder) {
+                rows.push(Row::Patch);
+            }
+            if game.languages.len() > 1 {
+                rows.push(Row::Language);
+            }
+            rows.extend(switches(tab));
+            rows.extend(mods(tab));
+        }
+        Tab::Graphics => {
+            rows.extend([Row::Scale, Row::Msaa, Row::Display]);
+            if game.renderers.len() > 1 {
+                rows.push(Row::Renderer);
+            }
+            rows.push(Row::Vsync);
+            rows.extend(switches(tab));
+            rows.extend(mods(tab));
+        }
+        Tab::Sound => {
+            rows.extend(switches(tab));
+            rows.extend(mods(tab));
+        }
+        Tab::Hotkeys => {
+            rows.extend((0..hotkeys::HOTKEYS.len()).map(Row::Hotkey));
+            rows.push(Row::HotkeysReset);
+        }
+        Tab::Advanced => {
+            rows.extend(switches(tab));
+            rows.extend(mods(tab));
+            rows.push(Row::SkipLauncher);
+            if XDG_OFFERED {
+                rows.push(Row::Files);
+            }
+        }
     }
     rows.extend([Row::Start, Row::Quit]);
     rows
@@ -1055,135 +1032,173 @@ fn add_patch(sdl: &Sdl, game: &Game, chosen: &str, patch: &[u8]) -> (String, boo
     }
 }
 
-/// A switch's label, and whether its row is on the advanced page: a label
-/// that starts `advanced:` in `recompSwitches`, such as Extreme Assault's
-/// `forbid16bitcolor`, which modern machines don't need.
-fn switch_label(game: &Game, index: usize) -> (&'static str, bool) {
-    let label = game.switches[index].2;
-    match label.strip_prefix("advanced:") {
-        Some(rest) => (rest.trim(), true),
-        None => (label, false),
-    }
+/// A switch's label and its tab: a label that starts `advanced:` or `graphics:` in
+/// `recompSwitches` sits on that tab, such as Extreme Assault's `forbid16bitcolor`, which
+/// draws less and which modern machines don't need.
+fn switch_label(game: &Game, index: usize) -> (&'static str, Tab) {
+    Tab::split_label(game.switches[index].2)
 }
 
-/// A row's top and height on the screen. Rows get shorter when there are too
-/// many to fit at the usual height, down to a little more than the font. The
-/// first page's first row is the folder's, which is taller and set apart.
-fn place(index: usize, count: usize, advanced: bool) -> (f32, f32) {
-    let folder = usize::from(!advanced);
-    if index < folder {
-        return (FOLDER_TOP, FOLDER_HEIGHT);
+/// A mod's label and its tab: a `//! launcher-advanced:` mod is on the Advanced tab, and a
+/// label may start `graphics:` or `sound:` as a switch's does.
+fn mod_label(game: &Game, index: usize) -> (&'static str, Tab) {
+    let (label, tab) = Tab::split_label(game.mods[index].1);
+    (label, if tab == Tab::Main && game.mods[index].3 { Tab::Advanced } else { tab })
+}
+
+/// A row's rectangle. A tab's rows get shorter when there are too many to fit at the usual
+/// height, down to a little more than the font; Start and Quit have the footer.
+fn row_area(rows: &[Row], index: usize, tab: Tab) -> [f32; 4] {
+    match rows[index] {
+        Row::Start => return [MARGIN, FOOTER_TOP, START_WIDTH, FOOTER_HEIGHT],
+        Row::Quit => {
+            let left = MARGIN + START_WIDTH + FOOTER_GAP;
+            return [left, FOOTER_TOP, WIDTH - MARGIN - left, FOOTER_HEIGHT];
+        }
+        _ => {}
     }
-    let pitch = ((ROWS_BOTTOM - ROWS_TOP) / (count - folder).max(1) as f32).min(ROW_HEIGHT + ROW_GAP);
+    let top = if tab == Tab::Main { MAIN_ROWS_TOP } else { ROWS_TOP };
+    let count = rows.len().saturating_sub(FOOTER_ROWS).max(1);
+    let pitch = ((ROWS_BOTTOM - top) / count as f32).min(ROW_HEIGHT + ROW_GAP);
     let gap = (pitch * ROW_GAP / (ROW_HEIGHT + ROW_GAP)).max(1.0);
-    (ROWS_TOP + (index - folder) as f32 * pitch, pitch - gap)
+    [MARGIN, top + index as f32 * pitch, WIDTH - 2.0 * MARGIN, pitch - gap]
 }
 
-fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, selected: usize, advanced: bool) {
+/// A row's label.
+fn label_of(game: &Game, row: Row) -> &'static str {
+    match row {
+        Row::Folder => "Choose folder...",
+        Row::File => "Choose a disc image or game file",
+        Row::Patch => PATCH_LABEL,
+        Row::Scale => "3D resolution",
+        Row::Msaa => "Anti-aliasing",
+        Row::Display => "Display",
+        Row::Renderer => "Renderer",
+        Row::Vsync => "VSync",
+        Row::Language => "Text language",
+        Row::Switch(switch) => switch_label(game, switch).0,
+        Row::Mod(index) => mod_label(game, index).0,
+        Row::Files => "Files kept",
+        Row::SkipLauncher => "Skip launcher next time",
+        Row::Hotkey(index) => hotkeys::HOTKEYS[index].label,
+        Row::HotkeysReset => "Reset to defaults",
+        Row::Start => "Start game",
+        Row::Quit => "Quit",
+    }
+}
+
+/// The tab bar: the tabs, the open one lit, and the marks that say LB and RB change tabs.
+fn draw_tab_bar(sdl: &Sdl, tabs: &[Tab], open: Tab) {
+    // No line under the bar (user, 2026-12-11): the open tab is the lit one.
+    for (area, tab) in tabs::areas(tabs, BAR_TOP).into_iter().zip(tabs) {
+        let [x, y, width, _] = area;
+        let is_open = *tab == open;
+        sdl.rect(area, if is_open { SELECTED } else { PANEL }, true);
+        sdl.rect(area, if is_open { BORDER } else { DIM }, false);
+        let label = tab.label();
+        sdl.write_small(x + (width - font::SMALL.text_width(label)) / 2.0, y + 1.0, label, if is_open { GOOD } else { DIM });
+    }
+    for (area, label) in tabs::badges(BAR_TOP).into_iter().zip(["LB", "RB"]) {
+        sdl.rect(area, DIM, false);
+        sdl.write_small(area[0] + (area[2] - font::SMALL.text_width(label)) / 2.0, area[1] + 1.0, label, DIM);
+    }
+}
+
+/// The game's folder and what was found in it, at the top of the main tab: information, not a row.
+fn draw_info(sdl: &Sdl, settings: &Settings, status: &(String, bool)) {
+    sdl.rect([MARGIN, INFO_TOP, WIDTH - 2.0 * MARGIN, INFO_HEIGHT], INFO, true);
+    let left = MARGIN + 4.0;
+    sdl.write_small(left, INFO_TOP + 1.0, "Game files", DIM);
+    let [first, second] = path_lines(&absolute(&settings.folder));
+    sdl.write_small(left, INFO_TOP + 13.0, &first, VALUE);
+    sdl.write_small(left, INFO_TOP + 25.0, &second, VALUE);
+    sdl.write_whole(left, INFO_TOP + 37.0, &status.0, if status.1 { GOOD } else { BAD });
+}
+
+/// The hint under the footer on tabs without a line of their own.
+const TAB_HINT: [&str; 2] = ["LB/RB or Q/E: change tab", "Arrows/d-pad, Enter/A, Esc: back"];
+
+fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, selected: usize, tab: Tab, tabs: &[Tab], waiting: bool) {
     unsafe {
         sdl.color(BACKGROUND);
         (sdl.clear)(sdl.renderer);
     }
     draw_frame(sdl);
-    // The line reads `TITLE - RUST - version` in every port.
-    let title = game.title.to_uppercase();
-    let rest = format!(" - RUST - {}", game.version);
-    let left = (WIDTH - (title.len() + rest.len()) as f32 * CHARACTER) / 2.0;
-    sdl.write(left, 12.0, &title, VALUE);
-    sdl.write(left + title.len() as f32 * CHARACTER, 12.0, &rest, DIM);
-    let all = rows(game, advanced, &settings.folder);
-    if advanced {
-        let left = MARGIN + 4.0;
-        sdl.write(left, FOLDER_TOP + 4.0, "Advanced settings", TEXT);
-        sdl.write(left, FOLDER_TOP + 17.0, "The defaults suit most machines.", DIM);
-        sdl.write(left, FOLDER_TOP + 30.0, "Change them if the game runs badly.", DIM);
+    draw_title(sdl, game);
+    draw_tab_bar(sdl, tabs, tab);
+    let all = rows(game, tab, &settings.folder);
+    if tab == Tab::Main {
+        draw_info(sdl, settings, status);
     }
+    let keys = hotkeys::all();
     for (index, row) in all.iter().enumerate() {
-        let (top, height) = place(index, all.len(), advanced);
-        let area = [MARGIN, top, WIDTH - 2.0 * MARGIN, height];
+        let area = row_area(&all, index, tab);
+        let [x, top, width, height] = area;
         sdl.rect(area, if index == selected { SELECTED } else { PANEL }, true);
         if index == selected {
             sdl.rect(area, BORDER, false);
             // A red marker on the selected row's left edge.
-            sdl.rect([MARGIN, top, 2.0, height], ACCENT, true);
+            sdl.rect([x, top, 2.0, height], ACCENT, true);
         }
-        let line = top + (height - CHARACTER) / 2.0;
+        // Start and Quit are the buttons of the footer, in the usual size; the rows' text is
+        // smaller.
+        let text_font = if matches!(row, Row::Start | Row::Quit) { &font::NORMAL } else { &font::ROW };
+        let line = top + (height - text_font.height) / 2.0;
         let left = MARGIN + 4.0;
+        let label = label_of(game, *row);
+        let centred = x + (width - text_font.text_width(label)) / 2.0;
         match row {
-            Row::Folder => {
-                sdl.write(left, top + 4.0, "Game files", TEXT);
-                sdl.write_right(top + 4.0, "Choose folder...", DIM);
-                let [first, second] = path_lines(&absolute(&settings.folder));
-                sdl.write_small(left, top + 15.0, &first, VALUE);
-                sdl.write_small(left, top + 23.0, &second, VALUE);
-                sdl.write_whole(left, top + 34.0, &status.0, if status.1 { GOOD } else { BAD });
-            }
-            Row::File => sdl.write(left, line, "Choose a disc image or game file", TEXT),
+            Row::Folder | Row::File => sdl.write_row(left, line, label, TEXT),
             Row::Patch => {
-                sdl.write(left, line, PATCH_LABEL, TEXT);
+                sdl.write_row(left, line, PATCH_LABEL, TEXT);
                 sdl.write_right(line, PATCH_ACTION, DIM);
             }
             Row::SkipLauncher if !status.1 => {
                 // Offered only once the game folder checks out.
-                sdl.write(left, line, "Skip launcher next time", DIM);
+                sdl.write_row(left, line, label, DIM);
                 sdl.write_right(line, "Off", DIM);
             }
-            Row::Scale | Row::Display | Row::Renderer | Row::Language | Row::Switch(_) | Row::Mod(_) | Row::Files | Row::SkipLauncher => {
-                let label = match row {
-                    Row::Files => "Files kept",
-                    Row::SkipLauncher => "Skip launcher next time",
-                    Row::Scale => "3D resolution",
-                    Row::Display => "Display",
-                    Row::Renderer => "Renderer",
-                    Row::Language => "Text language",
-                    Row::Switch(switch) => switch_label(game, *switch).0,
-                    Row::Mod(index) => game.mods[*index].1,
-                    _ => "",
-                };
-                if *row == Row::Scale && fixed_resolution(game, settings) {
-                    // Greyed out, with no arrows: there's nothing to choose.
-                    sdl.write(left, line, label, DIM);
-                    sdl.write_right(line, "640 x 480", DIM);
-                } else {
-                    sdl.write(left, line, label, TEXT);
-                    sdl.write_right(line, &value_text(game, *row, settings).unwrap_or_default(), VALUE);
-                }
+            Row::Hotkey(hotkey) => {
+                sdl.write_row(left, line, label, TEXT);
+                let value = if waiting && index == selected { HOTKEY_WAITING.to_string() } else { hotkeys::display_name(keys[*hotkey]) };
+                sdl.write_right(line, &value, VALUE);
             }
-            Row::Start => {
-                let label = "Start game";
-                let colour = if status.1 { GOOD } else { DIM };
-                sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, colour);
+            Row::Scale if fixed_resolution(game, settings) => {
+                // Greyed out, with no arrows: there's nothing to choose.
+                sdl.write_row(left, line, label, DIM);
+                sdl.write_right(line, "640 x 480", DIM);
             }
-            Row::Advanced | Row::Hotkeys | Row::Back | Row::Quit => {
-                let label = match row {
-                    Row::Advanced => "Advanced settings...",
-                    Row::Hotkeys => "Hotkeys...",
-                    Row::Back => "Back",
-                    _ => "Quit",
-                };
-                sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, TEXT);
+            Row::Msaa if !card_draws(game, settings) => {
+                sdl.write_row(left, line, label, DIM);
+                sdl.write_right(line, "Off", DIM);
+            }
+            Row::HotkeysReset => sdl.write_row(centred, line, label, TEXT),
+            Row::Quit => sdl.write(centred, line, label, TEXT),
+            Row::Start => sdl.write(centred, line, label, if status.1 { GOOD } else { DIM }),
+            _ => {
+                sdl.write_row(left, line, label, TEXT);
+                sdl.write_right(line, &value_text(game, *row, settings).unwrap_or_default(), VALUE);
             }
         }
     }
     // A warning takes the place of the two hint lines, which are the least needed.
-    let lines = match warning {
-        Some([first, second]) => [(first.as_str(), VALUE), (second.as_str(), VALUE)],
-        None if all.get(selected) == Some(&Row::Patch) => {
+    let lines = match (tab, warning) {
+        (Tab::Main, Some([first, second])) => [(first.as_str(), VALUE), (second.as_str(), VALUE)],
+        (Tab::Main, None) if all.get(selected) == Some(&Row::Patch) => {
             // The port never downloads it: the player does, from here.
             [("Pick or drop xa_r110.zip, from", DIM), (super::rtpatch::DOWNLOAD, VALUE)]
         }
-        None => {
-            let hint = if fixed_resolution(game, settings) {
-                "Software draws 3D at 640 x 480"
-            } else {
-                "Drop a disc image or folder here"
-            };
-            let keys = if advanced { "Arrows/d-pad, Enter/A, Esc to go back" } else if !status.1 { message::PROBLEM_HINT } else { "Arrows/d-pad, Enter/A, Esc to quit" };
-            [(hint, DIM), (keys, DIM)]
+        (Tab::Main, None) => {
+            let keys = if !status.1 { message::PROBLEM_HINT } else { "Arrows/d-pad, Enter/A, Esc to quit" };
+            [("Drop a disc image or folder here", DIM), (keys, DIM)]
         }
+        (Tab::Hotkeys, _) if waiting => [(HOTKEY_WAITING_HINT[0], VALUE), (HOTKEY_WAITING_HINT[1], DIM)],
+        (Tab::Hotkeys, _) => [(HOTKEY_HINT[0], DIM), (HOTKEY_HINT[1], DIM)],
+        (Tab::Graphics, _) if fixed_resolution(game, settings) => [("Software draws 3D at 640 x 480", DIM), (TAB_HINT[1], DIM)],
+        _ => [(TAB_HINT[0], DIM), (TAB_HINT[1], DIM)],
     };
     for (index, (text, colour)) in lines.iter().enumerate() {
-        sdl.write((WIDTH - text.len() as f32 * CHARACTER) / 2.0, HEIGHT - 26.0 + index as f32 * 12.0, text, *colour);
+        sdl.write_small((WIDTH - font::SMALL.text_width(text)) / 2.0, HEIGHT - 29.0 + index as f32 * 12.0, text, *colour);
     }
     if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
         unsafe { (sdl.present)(sdl.renderer) };
@@ -1204,18 +1219,24 @@ pub fn snapshot(game: &Game, settings: &Settings) {
         println!("no window for the launcher's picture");
         return;
     };
-    let all = rows(game, false, &settings.folder);
+    let tabs = tabs(game);
+    let all = rows(game, Tab::Main, &settings.folder);
     let start = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
     TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
-    draw(&sdl, game, settings, &folder_status(game, &settings.folder), &None, start, false);
+    draw(&sdl, game, settings, &folder_status(game, &settings.folder), &None, start, Tab::Main, &tabs, false);
     save_picture(&sdl, name);
     if let Some(text) = problem_text(game, &settings.folder) {
         println!("launcher message: {text}");
         message::draw(&sdl, game, "Game files", &message::lines(&text), 0, message::BACK, None);
         save_picture(&sdl, &format!("{name}-message"));
     }
+    // Each other tab as NAME-graphics.png and so on; the hotkeys waiting for a key, which
+    // has the longest texts.
+    for tab in tabs.iter().skip(1) {
+        draw(&sdl, game, settings, &folder_status(game, &settings.folder), &None, 0, *tab, &tabs, *tab == Tab::Hotkeys);
+        save_picture(&sdl, &format!("{name}-{}", tab.label().to_lowercase()));
+    }
     TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
-    hotkeys_picture(&sdl, game, name);
     sdl.close();
 }
 
@@ -1251,13 +1272,41 @@ fn fixed_resolution(game: &Game, settings: &Settings) -> bool {
     game.renderers.get(settings.renderer).is_some_and(|(_, label)| label.eq_ignore_ascii_case("Software"))
 }
 
+/// Whether the graphics card draws the game's 3D, which anti-aliasing needs: Glide, unless
+/// `--drawing=processor` asked for the processor. The chosen level is kept for when it does.
+fn card_draws(game: &Game, settings: &Settings) -> bool {
+    !fixed_resolution(game, settings) && !settings.processor
+}
+
+/// The next anti-aliasing level on the launcher's row, `step` 0 or 1 up, -1 down, round.
+fn msaa_after(level: i32, step: i32) -> i32 {
+    let count = recomp_msaa::LEVELS.len() as i32;
+    let at = recomp_msaa::choice_of(level) as i32 + if step == 0 { 1 } else { step };
+    recomp_msaa::LEVELS[at.rem_euclid(count) as usize]
+}
+
 /// The value a setting row shows on its right, between its arrows.
 fn value_text(game: &Game, row: Row, settings: &Settings) -> Option<String> {
     let value = match row {
         Row::Scale if fixed_resolution(game, settings) => return None,
-        Row::Scale => format!("{} x {}", 640 * settings.scale, 480 * settings.scale),
+        // Auto is the display's own size, which the launcher's window notes
+        // (`aspect::set_display`); with none known, only that it's the display's.
+        Row::Scale if settings.aspect == aspect::AUTO => match aspect::display() {
+            Some(display) => {
+                let (width, height) = aspect::size_for(aspect::AUTO, Some(display), aspect::DISPLAY_HEIGHT);
+                format!("Display {width} x {height}")
+            }
+            None => "Display".to_string(),
+        },
+        Row::Scale => {
+            let (width, height) = aspect::size_for(settings.aspect, aspect::display(), settings.height);
+            format!("{width} x {height}")
+        }
+        Row::Msaa if !card_draws(game, settings) => return None,
+        Row::Msaa => recomp_msaa::LABELS[recomp_msaa::choice_of(settings.msaa)].to_string(),
         Row::Display => (if settings.fullscreen { "Fullscreen" } else { "Window" }).to_string(),
         Row::Renderer => game.renderers.get(settings.renderer)?.1.to_string(),
+        Row::Vsync => (if settings.vsync { "On" } else { "Off" }).to_string(),
         Row::Language => game.languages.get(settings.language)?.1.to_string(),
         Row::Switch(switch) => (if settings.switches[switch] { "On" } else { "Off" }).to_string(),
         Row::Mod(index) => (if settings.mods[index] { "On" } else { "Off" }).to_string(),
@@ -1273,11 +1322,12 @@ fn value_text(game: &Game, row: Row, settings: &Settings) -> Option<String> {
 fn click_step(game: &Game, row: Row, settings: &Settings, x: f32) -> i32 {
     let right = WIDTH - MARGIN - 4.0;
     let Some(text) = value_text(game, row, settings) else { return 0 };
-    let left = right - text.len() as f32 * CHARACTER;
+    let character = font::ROW.width;
+    let left = right - font::ROW.text_width(&text);
     // A little wider than the arrow itself, which is one character.
-    if (left - CHARACTER..left + 1.5 * CHARACTER).contains(&x) {
+    if (left - character..left + 1.5 * character).contains(&x) {
         -1
-    } else if (right - 1.5 * CHARACTER..right + CHARACTER).contains(&x) {
+    } else if (right - 1.5 * character..right + character).contains(&x) {
         1
     } else {
         0
@@ -1300,11 +1350,11 @@ fn change(sdl: &Sdl, game: &Game, row: Row, step: i32, settings: &mut Settings, 
             unsafe { (sdl.pick_file)(folder_picked, std::ptr::null_mut(), sdl.window, std::ptr::null(), 0, start.as_ptr(), false) };
         }
         Row::Scale if fixed_resolution(game, settings) => {}
-        Row::Scale => {
-            let next = settings.scale as i32 + if step == 0 { 1 } else { step };
-            settings.scale = if next > LAST_SCALE as i32 { FIRST_SCALE } else if next < FIRST_SCALE as i32 { LAST_SCALE } else { next as u32 };
-        }
+        Row::Scale => (settings.aspect, settings.height) = aspect::next_choice(settings.aspect, aspect::display(), settings.height, step),
+        Row::Msaa if !card_draws(game, settings) => {}
+        Row::Msaa => settings.msaa = msaa_after(settings.msaa, step),
         Row::Display => settings.fullscreen = !settings.fullscreen,
+        Row::Vsync => settings.vsync = !settings.vsync,
         Row::Renderer => {
             // Past any the folder can't run, such as Glide on the German disc.
             let count = game.renderers.len() as i32;
@@ -1327,7 +1377,10 @@ fn change(sdl: &Sdl, game: &Game, row: Row, step: i32, settings: &mut Settings, 
         Row::Mod(index) => settings.mods[index] = !settings.mods[index],
         Row::Files => settings.xdg = !settings.xdg,
         Row::SkipLauncher if ready => settings.skip_launcher = !settings.skip_launcher,
-        Row::Hotkeys if step == 0 => hotkey_page(sdl, game),
+        Row::HotkeysReset if step == 0 => {
+            hotkeys::reset();
+            note("hotkeys reset");
+        }
         Row::Start if step == 0 && ready => return Some(true),
         Row::Quit if step == 0 => return Some(false),
         _ => {}
@@ -1335,154 +1388,27 @@ fn change(sdl: &Sdl, game: &Game, row: Row, step: i32, settings: &mut Settings, 
     None
 }
 
-/// The hotkey page's texts, each short enough for its line at full size
+/// The Hotkeys tab's texts, each short enough for its line at full size
 /// (`hotkey_texts_fit_the_screen`).
-const HOTKEYS_ABOUT: [&str; 2] = ["The keys this port adds.", "Move one that clashes with the game."];
 const HOTKEY_WAITING: &str = "Press a key or button";
-const HOTKEY_WAITING_HINT: &str = "Press a key or button, Esc/B: cancel";
-const HOTKEY_HINT: &str = "Enter: change  Del/X: none  Esc: back";
+const HOTKEY_WAITING_HINT: [&str; 2] = ["Press a key or button", "Esc/B: cancel"];
+const HOTKEY_HINT: [&str; 2] = ["Enter/A: change   Del/X: none", "LB/RB or Q/E: tab, Esc/B: back"];
 
-/// The "Hotkeys..." page: one row per key the port adds, then "Reset to defaults" and
-/// "Back". Enter or a click on a row waits for the next key, which becomes that hotkey's;
-/// Escape cancels the wait, or leaves the page. The keys are saved with the other settings
-/// when the game starts.
-fn hotkey_page(sdl: &Sdl, game: &Game) {
-    let count = hotkeys::HOTKEYS.len() + 2;
-    let (reset, back) = (count - 2, count - 1);
-    let mut selected = 0;
-    let mut waiting = false;
-    let mut event = Event([0; 128]);
-    loop {
-        while unsafe { (sdl.poll)(&mut event) } {
-            unsafe { (sdl.convert)(sdl.renderer, &mut event) };
-            let kind = event.u32_at(0);
-            if waiting {
-                if kind == EVENT_KEY_DOWN {
-                    let key = event.u32_at(28);
-                    if key != KEY_ESCAPE {
-                        hotkeys::set(selected, key);
-                        note(&format!("hotkey {} set to {}", hotkeys::HOTKEYS[selected].name, hotkeys::display_name(key)));
-                    }
-                    waiting = false;
-                } else if kind == EVENT_GAMEPAD_BUTTON_DOWN {
-                    // B cancels, as it leaves every page; any other button becomes the hotkey.
-                    let button = event.0[20];
-                    if button != BUTTON_EAST {
-                        hotkeys::set(selected, hotkeys::pad(button));
-                        eprintln!("launcher: hotkey {} set to {}", hotkeys::HOTKEYS[selected].name, hotkeys::display_name(hotkeys::pad(button)));
-                    }
-                    waiting = false;
-                } else if kind == EVENT_QUIT {
-                    return;
-                }
-                continue;
-            }
-            // Delete, Backspace or X turns the chosen hotkey off: no key triggers it.
-            let clear = match kind {
-                EVENT_KEY_DOWN => matches!(event.u32_at(28), KEY_DELETE | KEY_BACKSPACE),
-                EVENT_GAMEPAD_BUTTON_DOWN => event.0[20] == BUTTON_WEST,
-                _ => false,
-            };
-            if clear && selected < reset {
-                hotkeys::set(selected, hotkeys::NONE);
-                note(&format!("hotkey {} turned off", hotkeys::HOTKEYS[selected].name));
-                continue;
-            }
-            // (movement, press, leave)
-            let action = match kind {
-                EVENT_QUIT => return,
-                EVENT_KEY_DOWN => match event.u32_at(28) {
-                    KEY_UP => Some((-1, false, false)),
-                    KEY_DOWN => Some((1, false, false)),
-                    KEY_RETURN | KEY_SPACE => Some((0, true, false)),
-                    KEY_ESCAPE => Some((0, false, true)),
-                    _ => None,
-                },
-                EVENT_GAMEPAD_BUTTON_DOWN => match event.0[20] {
-                    BUTTON_UP => Some((-1, false, false)),
-                    BUTTON_DOWN => Some((1, false, false)),
-                    BUTTON_SOUTH => Some((0, true, false)),
-                    BUTTON_EAST | BUTTON_START => Some((0, false, true)),
-                    _ => None,
-                },
-                EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN => {
-                    let (x, y) = (event.f32_at(28), event.f32_at(32));
-                    let hit = (0..count).find(|index| {
-                        let (top, height) = place(*index, count, true);
-                        (MARGIN..WIDTH - MARGIN).contains(&x) && (top..top + height).contains(&y)
-                    });
-                    hit.and_then(|index| {
-                        selected = index;
-                        (kind == EVENT_MOUSE_BUTTON_DOWN).then_some((0, true, false))
-                    })
-                }
-                _ => None,
-            };
-            let Some((movement, press, leave)) = action else { continue };
-            if leave || (press && selected == back) {
-                return;
-            }
-            if movement != 0 {
-                selected = (selected as i32 + movement).rem_euclid(count as i32) as usize;
-            } else if press && selected == reset {
-                hotkeys::reset();
-                note("hotkeys reset");
-            } else if press {
-                waiting = true;
-            }
+/// What a key or button does on the Hotkeys tab while a hotkey waits for its new key: the
+/// next key or button becomes the hotkey's, and Escape or B cancels. Returns the new text for
+/// the log, if one was set.
+fn hotkey_answer(index: usize, kind: u32, key: u32, button: u8) -> Option<u32> {
+    match kind {
+        EVENT_KEY_DOWN if key != KEY_ESCAPE => {
+            hotkeys::set(index, key);
+            Some(key)
         }
-        draw_hotkeys(sdl, game, selected, waiting);
-        unsafe { (sdl.present)(sdl.renderer) };
-        unsafe { (sdl.delay)(FRAME_MILLISECONDS) };
-    }
-}
-
-fn draw_hotkeys(sdl: &Sdl, game: &Game, selected: usize, waiting: bool) {
-    let count = hotkeys::HOTKEYS.len() + 2;
-    let reset = count - 2;
-    unsafe {
-        sdl.color(BACKGROUND);
-        (sdl.clear)(sdl.renderer);
-    }
-    draw_frame(sdl);
-    let title = game.title.to_uppercase();
-    let rest = format!(" - RUST - {}", game.version);
-    let left = (WIDTH - (title.len() + rest.len()) as f32 * CHARACTER) / 2.0;
-    sdl.write(left, 12.0, &title, VALUE);
-    sdl.write(left + title.len() as f32 * CHARACTER, 12.0, &rest, DIM);
-    let left = MARGIN + 4.0;
-    sdl.write(left, FOLDER_TOP + 4.0, "Hotkeys", TEXT);
-    sdl.write(left, FOLDER_TOP + 17.0, HOTKEYS_ABOUT[0], DIM);
-    sdl.write(left, FOLDER_TOP + 30.0, HOTKEYS_ABOUT[1], DIM);
-    let keys = hotkeys::all();
-    for index in 0..count {
-        let (top, height) = place(index, count, true);
-        let area = [MARGIN, top, WIDTH - 2.0 * MARGIN, height];
-        sdl.rect(area, if index == selected { SELECTED } else { PANEL }, true);
-        if index == selected {
-            sdl.rect(area, BORDER, false);
-            sdl.rect([MARGIN, top, 2.0, height], ACCENT, true);
+        EVENT_GAMEPAD_BUTTON_DOWN if button != BUTTON_EAST => {
+            hotkeys::set(index, hotkeys::pad(button));
+            Some(hotkeys::pad(button))
         }
-        let line = top + (height - CHARACTER) / 2.0;
-        if index < reset {
-            sdl.write(left, line, hotkeys::HOTKEYS[index].label, TEXT);
-            let value = if waiting && index == selected { HOTKEY_WAITING.to_string() } else { hotkeys::display_name(keys[index]) };
-            sdl.write_right(line, &value, VALUE);
-        } else {
-            let label = if index == reset { "Reset to defaults" } else { "Back" };
-            sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, TEXT);
-        }
+        _ => None,
     }
-    let hint = if waiting { HOTKEY_WAITING_HINT } else { HOTKEY_HINT };
-    sdl.write((WIDTH - hint.len() as f32 * CHARACTER) / 2.0, HEIGHT - 20.0, hint, DIM);
-}
-
-/// The hotkey page waiting for a key, saved as NAME-hotkeys.png: its longest texts.
-fn hotkeys_picture(sdl: &Sdl, game: &Game, name: &str) {
-    TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
-    draw_hotkeys(sdl, game, 0, true);
-    save_picture(sdl, &format!("{name}-hotkeys"));
-    TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn show(game: &Game, mut settings: Settings) -> Outcome {
@@ -1497,12 +1423,15 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
         return Outcome::Unavailable(settings);
     };
     note("window open, checking the game");
-    let mut advanced = false;
-    let mut all = rows(game, advanced, &settings.folder);
+    let tabs = tabs(game);
+    let mut tab = Tab::Main;
+    let mut all = rows(game, tab, &settings.folder);
     let start_row = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
+    // Whether the chosen hotkey waits for its key.
+    let mut waiting = false;
     let mut status = folder_status(game, &settings.folder);
     note(&status.0);
-    let mut warning = folder_warning(&settings.folder);
+    let mut warning = folder_warning(game, &settings.folder);
     // Why starting or patching failed, with the row's line for it, until other files are
     // picked.
     let mut failure: Option<(&str, String)> = None;
@@ -1514,7 +1443,55 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
         let mut show_problem = false;
         while unsafe { (sdl.poll)(&mut event) } {
             unsafe { (sdl.convert)(sdl.renderer, &mut event) };
-            let action = match event.u32_at(0) {
+            let kind = event.u32_at(0);
+            // A hotkey waits for its key: every key and button is the answer, the ones that
+            // change tabs and rows too, and only Escape and B cancel.
+            if waiting {
+                if kind == EVENT_QUIT {
+                    result = Some(false);
+                    break;
+                }
+                if let Row::Hotkey(hotkey) = all[selected] {
+                    let answer = hotkey_answer(hotkey, kind, event.u32_at(28), event.0[20]);
+                    if let Some(key) = answer {
+                        note(&format!("hotkey {} set to {}", hotkeys::HOTKEYS[hotkey].name, hotkeys::display_name(key)));
+                    }
+                    if answer.is_some() || matches!(kind, EVENT_KEY_DOWN | EVENT_GAMEPAD_BUTTON_DOWN) {
+                        waiting = false;
+                    }
+                }
+                continue;
+            }
+            // Delete, Backspace or X turns the chosen hotkey off: no key triggers it.
+            let clear = match kind {
+                EVENT_KEY_DOWN => matches!(event.u32_at(28), KEY_DELETE | KEY_BACKSPACE),
+                EVENT_GAMEPAD_BUTTON_DOWN => event.0[20] == BUTTON_WEST,
+                _ => false,
+            };
+            if clear {
+                if let Row::Hotkey(hotkey) = all[selected] {
+                    hotkeys::set(hotkey, hotkeys::NONE);
+                    note(&format!("hotkey {} turned off", hotkeys::HOTKEYS[hotkey].name));
+                }
+                continue;
+            }
+            // LB and RB, Q and E, Page Up and Page Down, Ctrl+Tab, or a click on a tab.
+            let tab_step = match kind {
+                EVENT_KEY_DOWN => tabs::key_step(event.u32_at(28), event.0[32]),
+                EVENT_GAMEPAD_BUTTON_DOWN => tabs::button_step(event.0[20]),
+                _ => None,
+            };
+            let clicked = if kind == EVENT_MOUSE_BUTTON_DOWN { tabs::at(&tabs, BAR_TOP, event.f32_at(28), event.f32_at(32)).map(|index| tabs[index]) } else { None };
+            if let Some(next) = clicked.or_else(|| tab_step.map(|step| tabs::stepped(&tabs, tab, step))) {
+                if next != tab {
+                    tab = next;
+                    all = rows(game, tab, &settings.folder);
+                    selected = 0;
+                    note(&format!("tab {}", tab.label()));
+                }
+                continue;
+            }
+            let action = match kind {
                 EVENT_QUIT => Some((None, 0, true)),
                 EVENT_KEY_DOWN => match event.u32_at(28) {
                     KEY_UP => Some((Some(-1), 0, false)),
@@ -1536,8 +1513,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                     BUTTON_RIGHT => Some((None, 1, false)),
                     BUTTON_SOUTH => Some((None, 0, false)),
                     BUTTON_START => {
-                        advanced = false;
-                        all = rows(game, advanced, &settings.folder);
+                        // Start game, from any tab.
                         selected = all.iter().position(|row| *row == Row::Start).unwrap_or(start_row);
                         Some((None, 0, false))
                     }
@@ -1547,8 +1523,8 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 kind @ (EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN) => {
                     let (x, y) = (event.f32_at(28), event.f32_at(32));
                     let hit = (0..all.len()).find(|index| {
-                        let (top, height) = place(*index, all.len(), advanced);
-                        (MARGIN..WIDTH - MARGIN).contains(&x) && (top..top + height).contains(&y)
+                        let [left, top, width, height] = row_area(&all, *index, tab);
+                        (left..left + width).contains(&x) && (top..top + height).contains(&y)
                     });
                     match hit {
                         Some(index) => {
@@ -1565,15 +1541,12 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 _ => None,
             };
             let Some((movement, step, quit)) = action else { continue };
-            // Escape and B leave the advanced page before they leave the
-            // launcher, and closing the window always quits.
-            let closing = event.u32_at(0) == EVENT_QUIT;
-            let leave = advanced && ((quit && !closing) || (step == 0 && movement.is_none() && all[selected] == Row::Back));
-            let enter = !advanced && !quit && step == 0 && movement.is_none() && all[selected] == Row::Advanced;
-            if leave || enter {
-                advanced = enter;
-                all = rows(game, advanced, &settings.folder);
-                selected = if enter { 0 } else { all.iter().position(|row| *row == Row::Advanced).unwrap_or(0) };
+            // Escape and B go back to the main tab before they leave the launcher, and
+            // closing the window always quits.
+            if quit && kind != EVENT_QUIT && tab != Tab::Main {
+                tab = Tab::Main;
+                all = rows(game, tab, &settings.folder);
+                selected = 0;
                 continue;
             }
             if quit {
@@ -1585,6 +1558,18 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 continue;
             }
             let row = all[selected];
+            // Left and right move between the two buttons of the footer.
+            if step != 0 && matches!(row, Row::Start | Row::Quit) {
+                if (row == Row::Start) == (step > 0) {
+                    selected = all.iter().position(|other| *other != row && matches!(other, Row::Start | Row::Quit)).unwrap_or(selected);
+                }
+                continue;
+            }
+            // A hotkey's row waits for its new key.
+            if step == 0 && matches!(row, Row::Hotkey(_)) {
+                waiting = true;
+                continue;
+            }
             // Start with files that can't be used says why.
             if row == Row::Start && step == 0 && !status.1 {
                 show_problem = true;
@@ -1604,7 +1589,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 status = folder_status(game, &settings.folder);
                 note(&status.0);
                 failure = None;
-                all = rows(game, advanced, &settings.folder);
+                all = rows(game, tab, &settings.folder);
                 selected = all.iter().position(|row| *row == Row::Files).unwrap_or(0);
             }
             if let Some(done) = done {
@@ -1637,10 +1622,11 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             show_problem = !status.1;
             settings.renderer = loader::usable_renderer(game, &settings.folder, settings.renderer);
             loader::choose_renderer(game, settings.renderer);
-            warning = folder_warning(&settings.folder);
-            // The folder's row is on the first page.
-            advanced = false;
-            all = rows(game, advanced, &settings.folder);
+            warning = folder_warning(game, &settings.folder);
+            // The folder's rows and what was found are on the main tab.
+            tab = Tab::Main;
+            waiting = false;
+            all = rows(game, tab, &settings.folder);
             selected = if status.1 { all.iter().position(|row| *row == Row::Start).unwrap_or(0) } else { 0 };
         }
         // If unpacking a disc image fails the launcher stays, with the reason
@@ -1671,24 +1657,26 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
         if let Some(done) = result {
             break done;
         }
-        draw(&sdl, game, &settings, &status, &warning, selected, advanced);
+        draw(&sdl, game, &settings, &status, &warning, selected, tab, &tabs, waiting);
         unsafe { (sdl.delay)(FRAME_MILLISECONDS) };
     };
     note(if finished { "closing to start the game" } else { "closing, the player quit" });
     note_settings(game, &settings);
     sdl.close();
+    close(game, settings, finished)
+}
+
+/// What the launcher hands on when it closes, to start the game (`finished`)
+/// or not. The settings are kept either way: a row changed and then left with
+/// Quit (or Escape) stays changed at the next start (user, 2026-12-12: "clicking
+/// quit should save the settings", as Drakan's and the shared launcher do).
+fn close(game: &Game, settings: Settings, finished: bool) -> Outcome {
+    save(game, &settings);
     if finished {
-        save(game, &settings);
         Outcome::Start(settings)
     } else {
         Outcome::Quit
     }
-}
-
-// Stands in for the program's folder, for each test's thread.
-#[cfg(test)]
-thread_local! {
-    static TEST_PROGRAM_FOLDER: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1699,10 +1687,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_title_plate_is_as_wide_as_the_rows_and_clears_the_frame_and_tabs() {
+        let row = row_area(&[Row::Folder], 0, Tab::Main);
+        assert_eq!((PLATE[0], PLATE[2]), (row[0], row[2]));
+        // Clear of the steel frame above, and the tab bar 4 pixels below.
+        assert!(PLATE[1] > FRAME);
+        assert_eq!(BAR_TOP - (PLATE[1] + PLATE[3]), 4.0);
+        // The letters (16 high) fit inside the plate's rim.
+        assert!(TITLE_TOP > PLATE[1] && TITLE_TOP + 16.0 < PLATE[1] + PLATE[3]);
+        // The title clears the chevrons, each up to 6 pixels wide, by 2 pixels or more.
+        let line = "EXTREME ASSAULT - RUST - 0.62-beta";
+        let left = (WIDTH - line.len() as f32 * CHARACTER) / 2.0;
+        assert!(left >= PLATE[0] + CHEVRON_INSET + 6.0 + 2.0);
+    }
+
+    #[test]
     fn hotkey_texts_fit_the_screen() {
         // A line centred, or from the left margin, stays inside the frame.
-        for line in HOTKEYS_ABOUT.into_iter().chain([HOTKEY_WAITING_HINT, HOTKEY_HINT]) {
-            assert!(line.len() as f32 * CHARACTER <= WIDTH - 2.0 * MARGIN, "{line:?}");
+        for line in HOTKEY_WAITING_HINT.into_iter().chain(HOTKEY_HINT).chain(TAB_HINT) {
+            assert!(font::SMALL.text_width(line) <= WIDTH - 2.0 * MARGIN, "{line:?}");
         }
         // A hotkey's name shares its row with the wait for its key.
         for hotkey in hotkeys::HOTKEYS.iter() {
@@ -1710,12 +1713,194 @@ mod tests {
         }
     }
 
+    /// A game with these switches and nothing else, for the tabs' rows.
+    fn game_with(switches: &'static [(&'static str, u32, &'static str)]) -> Game {
+        Game {
+            title: "Test",
+            version: "0",
+            needs: "",
+            command: "",
+            switches,
+            renderers: &[("XA_3DFX.EXE", "Glide"), ("XA.EXE", "Software")],
+            languages: &[],
+            mods: &[],
+            modules: &[],
+            tables: &[],
+            icon: &[],
+            music: &[],
+            registry: &[],
+            cd: "",
+            install: &[],
+            cd_tracks: &[],
+            normal_exits: &[],
+        }
+    }
+
+    #[test]
+    fn a_switch_is_on_the_tab_its_label_names() {
+        let game = game_with(&[("plain", 0, "Plain"), ("low", 0, "graphics: Only low resolutions"), ("quiet", 0, "advanced: Quiet")]);
+        let on = |tab| rows(&game, tab, "/nowhere");
+        assert!(on(Tab::Main).contains(&Row::Switch(0)));
+        assert!(on(Tab::Graphics).contains(&Row::Switch(1)));
+        assert!(on(Tab::Advanced).contains(&Row::Switch(2)));
+        assert!(!on(Tab::Main).contains(&Row::Switch(1)));
+        assert_eq!(label_of(&game, Row::Switch(1)), "Only low resolutions");
+    }
+
+    #[test]
+    fn graphics_has_the_renderer_and_vsync() {
+        let game = game_with(&[]);
+        let graphics = rows(&game, Tab::Graphics, "/nowhere");
+        assert_eq!(graphics, [Row::Scale, Row::Msaa, Row::Display, Row::Renderer, Row::Vsync, Row::Start, Row::Quit]);
+        // None of them is on the main tab, which has the game's folder, the disc and the rest.
+        let main = rows(&game, Tab::Main, "/nowhere");
+        for row in [Row::Scale, Row::Msaa, Row::Display, Row::Renderer, Row::Vsync] {
+            assert!(!main.contains(&row));
+        }
+        assert_eq!(&main[..2], [Row::Folder, Row::File]);
+    }
+
+    /// Off unless asked for; the row steps Off, 2x, 4x, 8x both ways, and is greyed out (with
+    /// the choice kept) when the processor draws.
+    #[test]
+    fn anti_aliasing_starts_off_and_the_row_steps_through_the_levels() {
+        let game = game_with(&[]);
+        let mut settings = loader::settings_from_arguments(&game, &[]);
+        assert_eq!(settings.msaa, 1);
+        assert_eq!(label_of(&game, Row::Msaa), "Anti-aliasing");
+        assert_eq!(value_text(&game, Row::Msaa, &settings).as_deref(), Some("< Off >"));
+        let mut shown = Vec::new();
+        for _ in 0..4 {
+            settings.msaa = msaa_after(settings.msaa, 0);
+            shown.push(value_text(&game, Row::Msaa, &settings).unwrap());
+        }
+        assert_eq!(shown, ["< 2x >", "< 4x >", "< 8x >", "< Off >"]);
+        assert_eq!(msaa_after(1, -1), 8);
+        assert_eq!(msaa_after(4, -1), 2);
+        assert_eq!(loader::settings_from_arguments(&game, &["--msaa=4".to_string()]).msaa, 4);
+        assert_eq!(loader::settings_from_arguments(&game, &["--msaa=3".to_string()]).msaa, 2);
+        settings.msaa = 4;
+        settings.processor = true;
+        assert_eq!(value_text(&game, Row::Msaa, &settings), None);
+        assert_eq!(settings.msaa, 4);
+    }
+
+    #[test]
+    fn a_tab_without_rows_is_not_shown() {
+        // No switches, mods or sound rows: no Sound tab; Advanced always has *Skip launcher*.
+        let game = game_with(&[]);
+        let shown = tabs(&game);
+        assert_eq!(shown, [Tab::Main, Tab::Graphics, Tab::Hotkeys, Tab::Advanced]);
+        assert!(!shown.contains(&Tab::Sound));
+        let game = game_with(&[("loud", 0, "sound: Loud")]);
+        assert!(tabs(&game).contains(&Tab::Sound));
+    }
+
+    #[test]
+    fn skip_launcher_is_on_the_advanced_tab_not_the_main_one() {
+        let game = game_with(&[]);
+        assert!(!rows(&game, Tab::Main, "/nowhere").contains(&Row::SkipLauncher));
+        let advanced = rows(&game, Tab::Advanced, "/nowhere");
+        assert_eq!(advanced[..1], [Row::SkipLauncher]);
+        assert_eq!(advanced.contains(&Row::Files), XDG_OFFERED);
+        assert_eq!(label_of(&game, Row::SkipLauncher), "Skip launcher next time");
+    }
+
+    #[test]
+    fn every_tab_ends_with_start_and_quit_in_the_footer() {
+        // As the game's own: its three start-up options on Advanced (moved there from Graphics
+        // for the aspect ratio and anti-aliasing rows, 2026-12-12 and 2026-12-13; the aspect
+        // ratio row went into *3D resolution* on 2026-12-14).
+        let game = game_with(&[("a", 0, "advanced: A"), ("b", 0, "advanced: B"), ("c", 0, "advanced: C")]);
+        assert_eq!(rows(&game, Tab::Graphics, "/nowhere").len(), 7);
+        for tab in tabs(&game) {
+            let all = rows(&game, tab, "/nowhere");
+            assert_eq!(&all[all.len() - 2..], [Row::Start, Row::Quit], "{tab:?}");
+            let [_, start_top, start_width, _] = row_area(&all, all.len() - 2, tab);
+            let [quit_left, quit_top, quit_width, _] = row_area(&all, all.len() - 1, tab);
+            assert_eq!(start_top, quit_top);
+            assert!(MARGIN + start_width <= quit_left && quit_left + quit_width <= WIDTH - MARGIN, "{tab:?}");
+            // The rows above them keep clear of each other and of the footer.
+            let mut bottom = if tab == Tab::Main { INFO_TOP + INFO_HEIGHT } else { BAR_TOP + tabs::BAR_HEIGHT };
+            for index in 0..all.len() - 2 {
+                let [_, top, _, height] = row_area(&all, index, tab);
+                assert!(top >= bottom && height >= font::NORMAL.height, "{tab:?} row {index}");
+                bottom = top + height;
+            }
+            assert!(bottom <= FOOTER_TOP, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn the_hotkeys_tab_has_a_row_for_each_key() {
+        let game = game_with(&[]);
+        let all = rows(&game, Tab::Hotkeys, "/nowhere");
+        assert_eq!(all.len(), hotkeys::HOTKEYS.len() + 1 + FOOTER_ROWS);
+        assert_eq!(all[hotkeys::HOTKEYS.len()], Row::HotkeysReset);
+        // The longest label shares its row with the wait for a key.
+        for index in 0..hotkeys::HOTKEYS.len() {
+            assert!(label_of(&game, Row::Hotkey(index)).len() + 1 + HOTKEY_WAITING.len() <= LONGEST_TEXT);
+        }
+    }
+
+    #[test]
+    fn vsync_starts_off_and_the_row_toggles_it() {
+        let game = game_with(&[]);
+        let mut settings = loader::settings_from_arguments(&game, &[]);
+        assert!(!settings.vsync);
+        assert_eq!(value_text(&game, Row::Vsync, &settings).as_deref(), Some("< Off >"));
+        settings.vsync = true;
+        assert_eq!(value_text(&game, Row::Vsync, &settings).as_deref(), Some("< On >"));
+    }
+
+    /// One *3D resolution* row for size and shape, the display's own first (user, 2026-12-14:
+    /// "just make one row, with the displays resolution as default"); it was two rows, with
+    /// *Aspect ratio* (2026-12-12).
+    #[test]
+    fn one_resolution_row_starts_at_the_display_and_steps_through_every_size() {
+        let game = game_with(&[]);
+        let mut settings = loader::settings_from_arguments(&game, &[]);
+        assert!(!rows(&game, Tab::Graphics, "/nowhere").iter().any(|row| label_of(&game, *row) == "Aspect ratio"));
+        // The display's own size at first; with no display known (no window in tests) only
+        // that it's the display's.
+        assert_eq!((settings.aspect, settings.height), (aspect::AUTO, aspect::DISPLAY_HEIGHT));
+        assert_eq!(value_text(&game, Row::Scale, &settings).as_deref(), Some("< Display >"));
+        // Every size of every shape in one list, by width, and round again to the display's.
+        let mut shown = Vec::new();
+        for _ in 0..aspect::choices(None).len() {
+            (settings.aspect, settings.height) = aspect::next_choice(settings.aspect, None, settings.height, 1);
+            shown.push(value_text(&game, Row::Scale, &settings).unwrap());
+        }
+        assert_eq!(&shown[..6], ["< 640 x 480 >", "< 800 x 600 >", "< 1024 x 768 >", "< 1280 x 720 >", "< 1280 x 800 >", "< 1280 x 960 >"]);
+        assert_eq!(shown[shown.len() - 2], "< 5120 x 2160 >");
+        assert!(shown.iter().any(|size| size == "< 3440 x 1440 >"));
+        assert_eq!(shown[shown.len() - 1], "< Display >");
+        // Picking a size picks its shape: 1920 x 1080 is 16:9, 1280 x 800 is 16:10.
+        settings.aspect = 2;
+        settings.height = 1080;
+        assert_eq!(value_text(&game, Row::Scale, &settings).as_deref(), Some("< 1920 x 1080 >"));
+        // The longest value, a display's size, fits beside the label.
+        let longest = "< Display 3840 x 2160 >";
+        assert!(font::ROW.text_width(label_of(&game, Row::Scale)) + font::ROW.text_width(longest) + 2.0 * font::ROW.width <= WIDTH - 2.0 * MARGIN - 8.0);
+        // The software renderer draws 640 x 480: no choice to make.
+        settings.renderer = 1;
+        assert_eq!(value_text(&game, Row::Scale, &settings), None);
+        // `--aspect=` on the command line, in any case.
+        let given = loader::settings_from_arguments(&game, &["--aspect=21:9".to_string()]);
+        assert_eq!(given.aspect, 3);
+        let given = loader::settings_from_arguments(&game, &["--aspect=AUTO".to_string()]);
+        assert_eq!(given.aspect, aspect::AUTO);
+        // A size on the command line alone is that size at 4:3, as before there were shapes.
+        let given = loader::settings_from_arguments(&game, &["--height=768".to_string()]);
+        assert_eq!(aspect::size_for(given.aspect, None, given.height), (1024, 768));
+    }
+
     #[test]
     fn patch_texts_fit() {
         // The row's label and action, with a space between, and the hint line's address,
         // which has the whole width (user, 2026-11-20: the first label ran into the action).
         assert!(PATCH_LABEL.len() + 1 + PATCH_ACTION.len() <= LONGEST_TEXT);
-        assert!(super::super::rtpatch::DOWNLOAD.len() as f32 * CHARACTER <= WIDTH);
+        assert!(font::SMALL.text_width(super::super::rtpatch::DOWNLOAD) <= WIDTH - 2.0 * MARGIN);
     }
 
     #[test]

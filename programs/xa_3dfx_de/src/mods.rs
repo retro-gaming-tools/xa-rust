@@ -7,3 +7,6 @@ pub use glide::*;
 #[path = "../../../mods/miles.rs"]
 pub mod miles;
 pub use miles::*;
+#[path = "../../../mods/widescreen_de.rs"]
+pub mod widescreen_de;
+pub use widescreen_de::*;

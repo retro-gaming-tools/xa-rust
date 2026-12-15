@@ -7844,10 +7844,10 @@ pub fn f_060c4d44(cpu: &mut Cpu) {
   { let v = cpu.edx; cpu.set_segment(0, v as u16); }
   { let v: u32 = cpu.ecx; cpu.eax = v; }
   { let v: u32 = cpu.shr32(cpu.ecx, 2u32); cpu.ecx = v; }
-  { cpu.movs(4, false); }
+  { cpu.movs(4, true); }
   { let v: u8 = (cpu.eax as u8); cpu.ecx = (cpu.ecx & 0xffffff00) | v as u32; }
   { let v: u8 = (cpu.ecx as u8) & 0x3u8; cpu.ecx = (cpu.ecx & 0xffffff00) | v as u32; }
-  { cpu.movs(1, false); }
+  { cpu.movs(1, true); }
   { let v: u32 = cpu.pop(); cpu.eax = v; }
   { let v = cpu.pop(); cpu.set_segment(0, v as u16); }
   { let v = cpu.pop(); cpu.set_segment(3, v as u16); }

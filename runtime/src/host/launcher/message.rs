@@ -19,11 +19,15 @@ const KEY_C: u32 = 'c' as u32;
 
 /// The page's panel, and its text in the small font.
 const PANEL_AREA: [f32; 4] = [MARGIN, 30.0, WIDTH - 2.0 * MARGIN, 174.0];
-const TOP: f32 = 50.0;
-const PITCH: f32 = 8.0;
-const LINES: usize = 19;
+const TOP: f32 = 52.0;
+/// The small font has 12 rows, and its letters leave room above and below, so lines can be
+/// closer than that.
+const PITCH: f32 = 10.0;
+const LINES: usize = 15;
+/// The hint's top, under the buttons: a line of the small font ends at the frame.
+const HINT_TOP: f32 = HEIGHT - 17.0;
 /// The page's two buttons, under the panel, and their places in `BUTTONS`.
-const BUTTONS: [[f32; 4]; 2] = [[54.0, 207.0, 144.0, 15.0], [206.0, 207.0, 60.0, 15.0]];
+const BUTTONS: [[f32; 4]; 2] = [[54.0, 205.0, 144.0, 16.0], [206.0, 205.0, 60.0, 16.0]];
 const COPY: usize = 0;
 pub(super) const BACK: usize = 1;
 const COPY_LABEL: &str = "Copy to clipboard";
@@ -97,7 +101,7 @@ pub(super) fn draw(sdl: &Sdl, game: &Game, title: &str, lines: &[String], first:
     message_backdrop(sdl, game);
     message_panel(sdl, PANEL_AREA, false);
     let left = MARGIN + 4.0;
-    sdl.write(left, PANEL_AREA[1] + 6.0, title, bad);
+    sdl.write(left, PANEL_AREA[1] + 2.0, title, bad);
     for (index, line) in lines.iter().skip(first).take(LINES).enumerate() {
         sdl.write_small(left, TOP + index as f32 * PITCH, line, text);
     }
@@ -109,10 +113,10 @@ pub(super) fn draw(sdl: &Sdl, game: &Game, title: &str, lines: &[String], first:
     for (index, label) in [copy, "Back"].into_iter().enumerate() {
         let [x, y, width, height] = BUTTONS[index];
         message_panel(sdl, BUTTONS[index], index == selected);
-        sdl.write(x + (width - label.len() as f32 * CHARACTER) / 2.0, y + (height - CHARACTER) / 2.0, label, text);
+        sdl.write(x + (width - font::NORMAL.text_width(label)) / 2.0, y + (height - font::NORMAL.height) / 2.0, label, text);
     }
     let hint = if lines.len() > LINES { "C or X: copy   Up/Down: more   Esc/B: back" } else { "C or X: copy   Esc/B: back" };
-    sdl.write_small((WIDTH - hint.len() as f32 * CHARACTER * SMALL) / 2.0, HEIGHT - 14.0, hint, dim);
+    sdl.write_small((WIDTH - font::SMALL.text_width(hint)) / 2.0, HINT_TOP, hint, dim);
     if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
         unsafe { (sdl.present)(sdl.renderer) };
     }
@@ -239,8 +243,8 @@ mod tests {
         assert!(TOP + LINES as f32 * PITCH <= PANEL_AREA[1] + PANEL_AREA[3]);
         for (button, labels) in [(COPY, [COPY_LABEL, COPIED_LABEL, COPY_FAILED_LABEL]), (BACK, ["Back"; 3])] {
             let [x, y, width, height] = BUTTONS[button];
-            assert!(y >= PANEL_AREA[1] + PANEL_AREA[3] && y + height <= HEIGHT - 14.0);
-            assert!(labels.iter().all(|label| label.len() as f32 * CHARACTER <= width));
+            assert!(y >= PANEL_AREA[1] + PANEL_AREA[3] && y + height <= HINT_TOP);
+            assert!(labels.iter().all(|label| font::NORMAL.text_width(label) <= width));
             assert_eq!(button_at(x + width / 2.0, y + height / 2.0), Some(button));
         }
         assert_eq!(button_at(WIDTH / 2.0, TOP), None);

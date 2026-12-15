@@ -263,26 +263,48 @@ void main() {
 ";
 
 /// Copies a texture. With `u_key`, texels of the marker colour are left out,
-/// which is how 2D written to the frame buffer goes over 3D.
+/// which is how 2D written to the frame buffer goes over 3D, and the texel is
+/// picked in whole numbers from the pixel's place in `u_area` (the viewport:
+/// x, y, width, height), as `texel_of` does: at 2.25 pixels to a texel
+/// (1080 high) some pixels' middles fall exactly on a texel's edge, where the
+/// interpolated coordinate went either way from frame to frame, and the row
+/// beside a write's first or last is a stale one (`buffer_rows`).
 pub const COVER_FRAGMENT: &str = "#version 330 core
 uniform sampler2D u_picture;
 uniform int u_key;
+uniform ivec4 u_area;
 in vec2 v_at;
 out vec4 o_color;
 void main() {
-    vec4 texel = texture(u_picture, v_at);
-    if (u_key != 0 && texel.r > 0.99 && texel.g < 0.01 && texel.b > 0.99) {
-        discard;
+    vec4 texel;
+    if (u_key != 0) {
+        ivec2 size = textureSize(u_picture, 0);
+        ivec2 at = ivec2(gl_FragCoord.xy) - u_area.xy;
+        ivec2 picked = (2 * at + 1) * size / (2 * u_area.zw);
+        texel = texelFetch(u_picture, clamp(picked, ivec2(0), size - 1), 0);
+        if (texel.r > 0.99 && texel.g < 0.01 && texel.b > 0.99) {
+            discard;
+        }
+    } else {
+        texel = texture(u_picture, v_at);
     }
     o_color = texel;
 }
 ";
+
+/// The texel, of `texels` across the picture, that shows pixel `at` of
+/// `pixels` across the viewport: the one its middle falls in, in whole
+/// numbers, as the keyed cover's shader picks it.
+pub fn texel_of(at: i32, texels: i32, pixels: i32) -> i32 {
+    ((2 * at + 1) * texels / (2 * pixels)).clamp(0, texels - 1)
+}
 
 /// A program that draws one texture over the whole target.
 pub struct Cover {
     pub program: u32,
     pub turn: i32,
     pub key: i32,
+    pub area: i32,
     pub array: u32,
 }
 
@@ -291,19 +313,26 @@ impl Cover {
         let program = gl.program(COVER_VERTEX, COVER_FRAGMENT, &[])?;
         let mut array = 0;
         unsafe { (gl.gen_vertex_arrays)(1, &mut array) };
-        Ok(Cover { program, turn: gl.uniform(program, c"u_turn"), key: gl.uniform(program, c"u_key"), array })
+        let (turn, key, area) = (gl.uniform(program, c"u_turn"), gl.uniform(program, c"u_key"), gl.uniform(program, c"u_area"));
+        Ok(Cover { program, turn, key, area, array })
     }
 
     /// Draws the texture over the viewport. The caller has set the target,
     /// the viewport and blending.
-    pub fn draw(&self, gl: &Gl, texture: u32, turn: bool, key: bool) {
-        self.draw_in(gl, texture, turn, key, None);
+    pub fn draw(&self, gl: &Gl, texture: u32, turn: bool) {
+        self.draw_in(gl, texture, turn, false, None);
     }
 
-    /// Draws a keyed texture (2D over 3D) unturned, only on the target's rows
-    /// `[first, count]` when given, as the scissor allows.
-    pub fn draw_rows(&self, gl: &Gl, texture: u32, rows: Option<[i32; 2]>) {
-        self.draw_in(gl, texture, false, true, rows);
+    /// Draws a keyed texture (2D over 3D) unturned over `area`, the viewport
+    /// the caller has set (x, y, width, height), only on the target's rows
+    /// `[first, count]`, as the scissor allows.
+    pub fn draw_rows(&self, gl: &Gl, texture: u32, area: [i32; 4], rows: [i32; 2]) {
+        let [x, y, width, height] = area;
+        unsafe {
+            (gl.use_program)(self.program);
+            (gl.uniform_4i)(self.area, x, y, width, height);
+        }
+        self.draw_in(gl, texture, false, true, Some(rows));
     }
 
     fn draw_in(&self, gl: &Gl, texture: u32, turn: bool, key: bool, rows: Option<[i32; 2]>) {

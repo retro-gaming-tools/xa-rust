@@ -2,33 +2,39 @@ Extreme Assault Recompiled: Extreme Assault (Blue Byte, 1997) as a native Window
 
 **You need your own copy of Extreme Assault**: the English CD (E 1.1.0), the German CD (R 1.0.1), a copy patched to 1.23, or a repacked version of it. No game data is included.
 
-## Changes in 0.62-beta
+## Changes in 0.7-beta
 
-- **A repacked version of the game works.** Repacks made for DOSBox keep the patched game (1.23 for Glide, 1.22 for software) in one folder and the CD in another, as an `.iso` with an Ogg file for each audio track. Choose the folder that holds both: the launcher says "repacked", Start puts the game together once, and the CD music plays from the Ogg files, which stay where they are. Saves are kept in the port's own folder, not in the repack.
-- `./regenerate.sh` works for this game. It takes one or more folders, finds each of the game's programs in them by SHA-256 (the installed game, an unpacked disc, the files of the 3Dfx patch), checks every program it finds against its folder in `programs/`, and lists the others as not checked, so a copy of one version is enough. `./changes.sh` gives a line for each program instead of the translated code.
-- `programs/xa_3dfx/src/code/chunk_010.rs`, a file from an earlier translation that nothing used, is removed.
-- Scratching and crackling in the sound is fixed: a little less sound was made than the sound card played, and the gaps that left were audible. This was worst while the game loads.
-- The launcher's row *3D drawn by* is gone: the graphics card draws the Glide renderer's 3D wherever it has OpenGL 3.3, and an earlier choice of *CPU* no longer counts. Without OpenGL 3.3 the CPU still draws by itself, and `extreme-assault-rust.log` says which of the two draws.
-- Launcher texts that ran off the window or lost their beginning are shown whole, such as on the *Hotkeys...* page.
-- **F7** turns VSync off and on while you play, with a short note saying which, and the choice is kept for the next start. It's on by default. The key can be moved on the launcher's *Hotkeys...* page, and `--vsync=off` or `--vsync=on` on the command line works too.
-- VSync no longer tears a frame that comes too late: it waits for the next refresh. If a slow machine drops to half the screen's rate, turn VSync off with F7.
-- Starting in fullscreen no longer shows the game for a moment as a window first, and the first pictures are placed for the full screen from the start.
-- The launcher shows error messages in full, on a page of their own, where it used to cut them to one line, with a button that copies the message to the clipboard. *Start game* shows the message again.
-- A change of the *Files kept* row counts at once: a disc unpacked or copied right after it no longer goes to the old place.
+- **Widescreen** for the 3Dfx (Glide) version: at 16:10, 16:9 or 21:9 it shows more of the world at the sides, nothing stretched. The cockpit, HUD, menus and briefings stay 4:3 in the middle; the HUD isn't adjusted to widescreen yet. Aiming and the target markers stay where they belong.
+- **One *3D resolution* row**: the first choice, and the default, is your display's own size and shape (a Steam Deck starts at 1280 x 800), then every standard size of 4:3, 16:10, 16:9 and 21:9 (2560 x 1080, 3440 x 1440, 5120 x 2160). A display wider than 21:9, such as 32:9, gets bars at the sides instead of a fisheye view. `--aspect=` and `--height=` pick a size on the command line.
+- Menus and briefings fill the display's height at any size, with black at the sides.
+- **Anti-aliasing** (MSAA 2x, 4x or 8x) smooths the edges of the Glide renderer's 3D on the graphics card: a row on the launcher's *Graphics* tab, **F6** while you play, or `--msaa=` on the command line. Off by default.
+- **The launcher has tabs**: *Main*, *Graphics*, *Hotkeys* and *Advanced*, changed with LB and RB, Q and E, Page Up and Page Down, Ctrl+Tab or a click. *Start game* and *Quit* stay at the bottom of every tab. The text uses retro bitmap fonts with accents, and the title sits on a plate.
+- *Skip launcher next time* and the original's three start-up options are on the *Advanced* tab.
+- **VSync is off by default**, with a row on the *Graphics* tab beside F7. A choice saved by an earlier version is kept.
+- *Quit* in the launcher keeps the settings too, as *Start game* does.
+- The new frame counter (F10): a card with the frames per second, the average frame time and a graph of the last 60 frames.
+- In the German game, resetting the controls in Adjust Controls shows the message about the controller again, and the next start brings the controller's layout back.
+- The message after resetting the controls shows its pointer at once, and the mouse and the controller's sticks move it.
+- Thin dark lines that flickered across the HUD at 1080 lines are gone.
+- A copy whose programs hold the same code as a supported version, but differ elsewhere, starts with a warning that it's untested, instead of being refused.
+- A translation error is fixed: 58 block copies in each program copied only a few bytes.
+- A crash is written to `extreme-assault-rust.log` with its details, a memory request too large is refused cleanly, and a full disk is reported.
+- A repacked game no longer starts from a copy of its installed game without the CD ("NO EXTREME ASSAULT CD found").
 
 The full history is in `CHANGELOG.md`.
 
 ## Downloads
 
-- `extreme-assault-rust-0.62-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
-- `extreme-assault-rust-0.62-beta-linux-x64.AppImage`: make it executable and start it.
-- `extreme-assault-rust-0.62-beta-SHA256SUMS.txt`: checksums of both.
+- `extreme-assault-rust-0.7-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
+- `extreme-assault-rust-0.7-beta-linux-x64.AppImage`: make it executable and start it.
+- `extreme-assault-rust-0.7-beta-SHA256SUMS.txt`: checksums of both.
 
 In the launcher, pick your disc image or game folder, or drop it onto the window.
 
 ## Features
 
 - The 3Dfx Glide renderer, drawn by the port on the GPU (OpenGL 3.3, with the CPU standing in where there's none), at higher resolutions than the original, with no 3Dfx card or Glide wrapper. The original software renderer is still available.
+- Widescreen (16:10, 16:9 and 21:9) and anti-aliasing for the Glide renderer.
 - The original start-up options in the launcher.
 
 ## Status

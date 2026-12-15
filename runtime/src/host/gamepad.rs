@@ -253,6 +253,14 @@ fn set_trigger(cpu: &mut Cpu, index: usize, button: u8, value: f32) {
     }
 }
 
+/// How far the sticks move the pointer in `elapsed` seconds, in pixels, x
+/// and y: the left stick fast, the right one for fine aiming. Also the
+/// port's message box (`video::dialog`) moves its drawn pointer by it.
+pub(crate) fn pointer_motion(sticks: [[f32; 2]; 2], elapsed: f32) -> [f32; 2] {
+    let elapsed = elapsed.min(LONGEST_STEP);
+    [0, 1].map(|axis| (0..2).map(|stick| curve(sticks[stick][axis]) * SPEEDS[stick] * elapsed).sum())
+}
+
 /// Moves the pointer for the time since the last call.
 pub fn advance(cpu: &mut Cpu) {
     if cpu.host.timers.dos {
@@ -269,9 +277,9 @@ pub fn advance(cpu: &mut Cpu) {
     let elapsed = (now - pad.last).as_secs_f32().min(LONGEST_STEP);
     pad.last = now;
     let mut whole = [0i32; 2];
+    let wanted = pointer_motion(pad.sticks, elapsed);
     for axis in 0..2 {
-        let wanted: f32 = (0..2).map(|stick| curve(pad.sticks[stick][axis]) * SPEEDS[stick] * elapsed).sum();
-        let total = pad.leftover[axis] + wanted;
+        let total = pad.leftover[axis] + wanted[axis];
         whole[axis] = total.trunc() as i32;
         pad.leftover[axis] = total.fract();
     }

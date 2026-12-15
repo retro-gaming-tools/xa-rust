@@ -5,9 +5,17 @@
 //! key), `type:TEXT` (characters, as typed), `fps` (the
 //! frame rate since the last `fps`), `stick:X,Y` (the left stick, from -1 to 1),
 //! `pad:south`, `pad:east` or `pad:start` (a controller button), `trigger:rt` or
-//! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS` (prints the
-//! 32-bit value there, in hex), `poke:ADDRESS,VALUE` (writes one, both in hex), `answer:yes` or `answer:no` (how questions a
+//! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS[>OFFSET…]` (prints the
+//! 32-bit value there, in hex, read through pointers on the way), `poke:ADDRESS,VALUE`
+//! (writes one, both in hex), `answer:yes` or `answer:no` (how questions a
 //! mod asks are answered, since there's no window to click) and `quit`.
+//! `until-changed:SHOT,PERCENT,SECONDS` and `until-memory:ADDRESS[>OFFSET…]=VALUE,SECONDS`
+//! (hex but SECONDS) wait for the game instead of the clock: until the screen differs
+//! that much from `shot:SHOT`, or a value in the game's memory equals VALUE; the run
+//! fails after SECONDS. `until:NAME,SECONDS` waits for a state a port's mod names with
+//! `set_condition`. `click-until:X,Y,ADDRESS[>OFFSET…]=VALUE,SECONDS` clicks again every
+//! 3 s until the value is there, for a menu that shows before it takes input. (From
+//! Drakan's runtime, 2026-12-12.)
 //! For a game with a Windows menu bar: `command:ID` sends a menu command (in
 //! hex), `menu` prints the menu as the game has it now, `pick:0,2` picks the
 //! entry at those places in its lists, and `dialog:ID` prints a dialog
@@ -39,7 +47,30 @@ pub struct Script {
     pub answer: bool,
     /// Whether the run has a script at all.
     pub scripted: bool,
+    /// When the `until-…` step at the front began waiting.
+    pub waiting: Option<Instant>,
+    /// When `click-until:` last clicked.
+    pub clicked: Option<Instant>,
+    /// The game states a port's mods name for `until:NAME`, with `set_condition`.
+    pub conditions: Vec<(&'static str, Condition)>,
 }
+
+/// A game state a mod can tell, such as "a mission runs".
+pub type Condition = fn(&Cpu) -> bool;
+
+/// Names a game state for the script's `until:NAME,SECONDS`. A second call
+/// with the same name replaces the first.
+pub fn set_condition(cpu: &mut Cpu, name: &'static str, condition: Condition) {
+    let conditions = &mut cpu.host.script.conditions;
+    conditions.retain(|(known, _)| *known != name);
+    conditions.push((name, condition));
+}
+
+/// How often an `until-…` step looks again.
+const UNTIL_POLL: Duration = Duration::from_millis(100);
+
+/// How long `click-until:` waits for its click to count before clicking again.
+const CLICK_AGAIN: Duration = Duration::from_secs(3);
 
 impl Script {
     pub fn from_environment() -> Script {
@@ -51,6 +82,9 @@ impl Script {
             fps_mark: (0, Instant::now()),
             answer: true,
             scripted: !text.trim().is_empty(),
+            waiting: None,
+            clicked: None,
+            conditions: Vec::new(),
         }
     }
 }
@@ -58,6 +92,45 @@ impl Script {
 fn pair(value: &str) -> (u32, u32) {
     let (x, y) = value.split_once(',').unwrap_or((value, "0"));
     (x.parse().unwrap_or(0), y.parse().unwrap_or(0))
+}
+
+/// `ADDRESS>OFFSET>OFFSET…` in hex: the value at ADDRESS, then for each offset the
+/// value at what was read plus the offset. None when a pointer on the way is 0
+/// (not set up yet) or the text isn't hex.
+fn read_chain(cpu: &Cpu, chain: &str) -> Option<u32> {
+    let mut parts = chain.split('>').map(|part| u32::from_str_radix(part, 16).ok());
+    let mut value = cpu.r32(parts.next()??);
+    for offset in parts {
+        if value == 0 {
+            return None;
+        }
+        value = cpu.r32(value.wrapping_add(offset?));
+    }
+    Some(value)
+}
+
+/// Moves the pointer to a place, and clicks there if asked: for the window's messages
+/// and for a DOS program's mouse handler.
+fn move_and_click(cpu: &mut Cpu, x: u32, y: u32, click: bool) {
+    cpu.host.pointer = (x, y);
+    // A DOS program that moves its own pointer by the mouse's
+    // movement follows ours exactly once both sit in an edge,
+    // so a move into an edge pushes on past it.
+    if cpu.host.timers.dos {
+        const PAST: i32 = 1000;
+        let push = |at: u32, last: u32| if at == 0 { -PAST } else if at >= last { PAST } else { 0 };
+        crate::host::dos::push_past_edge(cpu, push(x, 639), push(y, 479));
+    }
+    let position = x | (y << 16);
+    cpu.host.post((WM_MOUSEMOVE, 0, position));
+    if click {
+        cpu.host.post((WM_LBUTTONDOWN, MK_LBUTTON, position));
+        cpu.host.post((WM_LBUTTONUP, 0, position));
+        // A DOS program's mouse handler hears the left button go
+        // down and up.
+        crate::host::dos::mouse_button_state(cpu, 1);
+        crate::host::dos::mouse_button_state(cpu, 0);
+    }
 }
 
 fn print_menu(items: &[crate::host::video::menu::Item], depth: usize) {
@@ -96,6 +169,12 @@ fn picture_now(cpu: &mut Cpu) -> Option<(u32, u32, Vec<u8>)> {
     })
 }
 
+/// The width in game pixels of Glide's pictures (`host::aspect`), 640 before
+/// Glide opens or without it.
+fn canvas_of(cpu: &Cpu) -> u32 {
+    cpu.host.glide.as_ref().map_or(super::GAME_WIDTH, |glide| glide.canvas) as u32
+}
+
 fn remember(name: &str, width: u32, height: u32, pixels: &[u8]) {
     SHOTS.with(|shots| shots.borrow_mut().insert(name.to_string(), (width, height, pixels.to_vec())));
 }
@@ -111,13 +190,18 @@ pub(crate) fn changed_share(a: (u32, u32, &[u8]), b: (u32, u32, &[u8])) -> f64 {
 }
 
 /// The brightness of each pixel in an area given in game pixels (640x480),
-/// from 0 to 255, from an RGB picture of any size.
-pub(crate) fn area_brightness((width, height, pixels): (u32, u32, &[u8]), [x, y, w, h]: [u32; 4]) -> Vec<f64> {
-    let (sx, sy) = (width as f64 / 640.0, height as f64 / 480.0);
+/// from 0 to 255, from an RGB picture of any size. `canvas` is the width in
+/// game pixels of a Glide picture (`host::aspect`): on a wider canvas the
+/// game's 640 columns are its middle. A picture of 4:3's shape is taken as
+/// 640 wide whatever `canvas` says, as one from before Glide opened is.
+pub(crate) fn area_brightness((width, height, pixels): (u32, u32, &[u8]), [x, y, w, h]: [u32; 4], canvas: u32) -> Vec<f64> {
+    let canvas = if width * 3 == height * 4 { 640 } else { canvas.max(640) };
+    let (sx, sy) = (width as f64 / canvas as f64, height as f64 / 480.0);
+    let margin = ((canvas - 640) / 2) as f64;
     let mut values = Vec::new();
     for gy in y..(y + h).min(480) {
         for gx in x..(x + w).min(640) {
-            let (px, py) = (((gx as f64 + 0.5) * sx) as u32, ((gy as f64 + 0.5) * sy) as u32);
+            let (px, py) = (((gx as f64 + margin + 0.5) * sx) as u32, ((gy as f64 + 0.5) * sy) as u32);
             let at = ((py.min(height - 1) * width + px.min(width - 1)) * 3) as usize;
             let (r, g, b) = (pixels[at] as f64, pixels[at + 1] as f64, pixels[at + 2] as f64);
             values.push(0.299 * r + 0.587 * g + 0.114 * b);
@@ -138,8 +222,8 @@ pub(crate) fn mean_and_spread(values: &[f64]) -> (f64, f64) {
 /// neighbouring game pixels in the middle of the screen whose brightness
 /// jumps by more than 60. A 3D scene or a menu stays far below a tenth;
 /// Extreme Assault's static, in 2x2 blocks, measures about 0.3.
-pub(crate) fn static_share(picture: (u32, u32, &[u8])) -> f64 {
-    let values = area_brightness(picture, [120, 120, 400, 240]);
+pub(crate) fn static_share(picture: (u32, u32, &[u8]), canvas: u32) -> f64 {
+    let values = area_brightness(picture, [120, 120, 400, 240], canvas);
     let jumps = values.windows(2).filter(|pair| (pair[0] - pair[1]).abs() > 60.0).count();
     jumps as f64 / values.len().max(2) as f64
 }
@@ -150,14 +234,23 @@ mod tests {
     fn area_measures() {
         // A 4x2 picture scaled to the game's 640x480: left half black, right white.
         let pixels: Vec<u8> = (0..8).flat_map(|i| if i % 4 < 2 { [0u8; 3] } else { [255u8; 3] }).collect();
-        let values = super::area_brightness((4, 2, &pixels), [0, 0, 640, 480]);
+        let values = super::area_brightness((4, 2, &pixels), [0, 0, 640, 480], 640);
         let (mean, spread) = super::mean_and_spread(&values);
         assert!((mean - 127.5).abs() < 0.5 && (spread - 127.5).abs() < 0.5);
-        assert_eq!(super::mean_and_spread(&super::area_brightness((4, 2, &pixels), [0, 0, 320, 480])), (0.0, 0.0));
+        assert_eq!(super::mean_and_spread(&super::area_brightness((4, 2, &pixels), [0, 0, 320, 480], 640)), (0.0, 0.0));
         // Noise: alternating pixels at the game's size.
         let noise: Vec<u8> = (0..640 * 480).flat_map(|i| if (i + i / 640) % 2 == 0 { [0u8; 3] } else { [255u8; 3] }).collect();
-        assert!(super::static_share((640, 480, &noise)) > 0.9);
-        assert!(super::static_share((4, 2, &pixels)) < 0.01);
+        assert!(super::static_share((640, 480, &noise), 640) > 0.9);
+        assert!(super::static_share((4, 2, &pixels), 640) < 0.01);
+        // The same 640x480 noise in the middle of a black 854-wide canvas is found
+        // at the same game positions, and a 4:3 picture ignores the canvas.
+        let wide: Vec<u8> = (0..854 * 480).flat_map(|i| {
+            let (x, y) = (i % 854, i / 854);
+            if (107..747).contains(&x) && (x - 107 + y) % 2 == 0 { [255u8; 3] } else { [0u8; 3] }
+        }).collect();
+        assert!(super::static_share((854, 480, &wide), 854) > 0.9);
+        assert_eq!(super::mean_and_spread(&super::area_brightness((854, 480, &wide), [0, 0, 1, 480], 854)).0 > 0.0, true);
+        assert!(super::static_share((640, 480, &noise), 854) > 0.9);
     }
 
     #[test]
@@ -168,6 +261,18 @@ mod tests {
         assert_eq!(super::changed_share((2, 2, &a), (2, 2, &a)), 0.0);
         assert_eq!(super::changed_share((2, 2, &a), (2, 2, &b)), 0.25);
         assert_eq!(super::changed_share((2, 2, &a), (4, 1, &b)), 1.0);
+    }
+
+    #[test]
+    fn read_chain_follows_pointers_and_stops_at_null() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.w32(0x1000, 0x2000);
+        cpu.w32(0x2010, 0x3000);
+        cpu.w32(0x3004, 0x2a);
+        assert_eq!(super::read_chain(&cpu, "1000"), Some(0x2000));
+        assert_eq!(super::read_chain(&cpu, "1000>10>4"), Some(0x2a));
+        assert_eq!(super::read_chain(&cpu, "1100>10"), None);
+        assert_eq!(super::read_chain(&cpu, "zz"), None);
     }
 
     #[test]
@@ -269,24 +374,87 @@ pub fn advance(cpu: &mut Cpu) {
             "stats" => crate::host::video::toggle_stats(cpu),
             "move" | "click" => {
                 let (x, y) = pair(value);
-                cpu.host.pointer = (x, y);
-                // A DOS program that moves its own pointer by the mouse's
-                // movement follows ours exactly once both sit in an edge,
-                // so a move into an edge pushes on past it.
-                if cpu.host.timers.dos {
-                    const PAST: i32 = 1000;
-                    let push = |at: u32, last: u32| if at == 0 { -PAST } else if at >= last { PAST } else { 0 };
-                    crate::host::dos::push_past_edge(cpu, push(x, 639), push(y, 479));
+                move_and_click(cpu, x, y, name == "click");
+            }
+            // `click-until:X,Y,ADDRESS[>OFFSET…]=VALUE,SECONDS` (hex but X, Y and
+            // SECONDS): clicks, and clicks again every 3 s until the value is
+            // there, such as the next menu's number; the run fails after SECONDS.
+            // A menu can show before it takes input (Drakan's main menu ignored
+            // a click 2 s after it appeared when the game started slowly).
+            "click-until" => {
+                let mut parts = value.splitn(3, ',');
+                let (x, y) = (parts.next().unwrap_or("0").parse().unwrap_or(0u32), parts.next().unwrap_or("0").parse().unwrap_or(0u32));
+                let rest = parts.next().unwrap_or("");
+                let (condition, seconds) = rest.rsplit_once(',').unwrap_or((rest, "60"));
+                let limit = Duration::from_secs_f64(seconds.parse().unwrap_or(60.0));
+                let (chain, wanted) = condition.split_once('=').unwrap_or((condition, "0"));
+                let wanted = u32::from_str_radix(wanted, 16).unwrap_or(0);
+                let since = *cpu.host.script.waiting.get_or_insert_with(Instant::now);
+                if read_chain(cpu, chain) == Some(wanted) {
+                    cpu.host.script.waiting = None;
+                    cpu.host.script.clicked = None;
+                    println!("click-until:{condition} after {:.1} s: ok", since.elapsed().as_secs_f64());
+                    continue;
                 }
-                let position = x | (y << 16);
-                cpu.host.post((WM_MOUSEMOVE, 0, position));
-                if name == "click" {
-                    cpu.host.post((WM_LBUTTONDOWN, MK_LBUTTON, position));
-                    cpu.host.post((WM_LBUTTONUP, 0, position));
-                    // A DOS program's mouse handler hears the left button go
-                    // down and up.
-                    crate::host::dos::mouse_button_state(cpu, 1);
-                    crate::host::dos::mouse_button_state(cpu, 0);
+                if since.elapsed() > limit {
+                    println!("expect failed: click-until:{condition} not reached in {seconds} s");
+                    std::process::exit(3);
+                }
+                if cpu.host.script.clicked.map_or(true, |at| at.elapsed() >= CLICK_AGAIN) {
+                    if cpu.host.script.clicked.is_some() {
+                        println!("click-until: {x},{y} again, {chain} is still {:?}", read_chain(cpu, chain));
+                    }
+                    cpu.host.script.clicked = Some(Instant::now());
+                    move_and_click(cpu, x, y, true);
+                }
+                let again = step.clone();
+                cpu.host.script.steps.push_front(again);
+                cpu.host.script.next_step = Instant::now() + UNTIL_POLL;
+                return;
+            }
+            // `until-changed:SHOT,PERCENT,SECONDS`: waits until the screen differs that
+            // much from an earlier shot, then goes on; the run fails after SECONDS.
+            // Fixed waits made zones flaky when three ran at once and the game was
+            // slower (Drakan, 2026-12-12).
+            // `until-memory:ADDRESS[>OFFSET…]=VALUE,SECONDS`, hex but SECONDS: waits until the
+            // 32-bit value equals VALUE. Each `>OFFSET` reads a pointer first and adds the
+            // offset, so a zone can wait on an engine's state.
+            // `until:NAME,SECONDS`: waits for a game state a mod named with `set_condition`.
+            "until" | "until-changed" | "until-memory" => {
+                let (condition, seconds) = value.rsplit_once(',').unwrap_or((value, "60"));
+                let limit = Duration::from_secs_f64(seconds.parse().unwrap_or(60.0));
+                let met = if name == "until" {
+                    let found = cpu.host.script.conditions.iter().find(|(known, _)| *known == condition).map(|(_, test)| *test);
+                    let Some(test) = found else {
+                        println!("expect failed: no mod tells the state until:{condition}");
+                        std::process::exit(3);
+                    };
+                    test(cpu)
+                } else if name == "until-memory" {
+                    let (chain, wanted) = condition.split_once('=').unwrap_or((condition, "0"));
+                    let wanted = u32::from_str_radix(wanted, 16).unwrap_or(0);
+                    read_chain(cpu, chain) == Some(wanted)
+                } else {
+                    let (shot, percent) = condition.split_once(',').unwrap_or((condition, "20"));
+                    let percent: f64 = percent.parse().unwrap_or(20.0);
+                    let earlier = SHOTS.with(|shots| shots.borrow().get(shot).cloned());
+                    match (earlier, picture_now(cpu)) {
+                        (Some((w, h, old)), Some((width, height, now))) => changed_share((w, h, &old), (width, height, &now)) * 100.0 >= percent,
+                        _ => false,
+                    }
+                };
+                let since = *cpu.host.script.waiting.get_or_insert_with(Instant::now);
+                if met {
+                    cpu.host.script.waiting = None;
+                    println!("{name}:{condition} after {:.1} s: ok", since.elapsed().as_secs_f64());
+                } else if since.elapsed() > limit {
+                    println!("expect failed: {name}:{condition} not reached in {seconds} s");
+                    std::process::exit(3);
+                } else {
+                    let again = step.clone();
+                    cpu.host.script.steps.push_front(again);
+                    cpu.host.script.next_step = Instant::now() + UNTIL_POLL;
+                    return;
                 }
             }
             "key" if cpu.host.timers.dos => {
@@ -319,10 +487,11 @@ pub fn advance(cpu: &mut Cpu) {
                 gamepad::set_axis(cpu, 0, x.parse().unwrap_or(0.0));
                 gamepad::set_axis(cpu, 1, y.parse().unwrap_or(0.0));
             }
-            "peek" => {
-                let at = u32::from_str_radix(value, 16).unwrap_or(0);
-                println!("peek {at:x} = {:#x}", cpu.r32(at));
-            }
+            // `peek:ADDRESS[>OFFSET…]`, hex, read through pointers as `until-memory:` does.
+            "peek" => match read_chain(cpu, value) {
+                Some(found) => println!("peek {value} = {found:#x}"),
+                None => println!("peek {value}: a null pointer on the way"),
+            },
             // `expect:ADDRESS,VALUE[,MASK]`, all in hex: ends the run with an
             // error when the 32-bit value there, masked, differs, so a check
             // can prove the game reached the level or loaded the save it should.
@@ -361,8 +530,9 @@ pub fn advance(cpu: &mut Cpu) {
                 let numbers: Vec<f64> = value.split(',').map(|part| part.trim().parse().unwrap_or(0.0)).collect();
                 let area = [0, 1, 2, 3].map(|index| numbers.get(index).copied().unwrap_or(0.0) as u32);
                 let least = numbers.get(4).copied().unwrap_or(0.0);
+                let canvas = canvas_of(cpu);
                 let measured = picture_now(cpu).map(|(width, height, pixels)| {
-                    let (mean, spread) = mean_and_spread(&area_brightness((width, height, &pixels), area));
+                    let (mean, spread) = mean_and_spread(&area_brightness((width, height, &pixels), area, canvas));
                     if name == "varied" { spread } else { mean }
                 });
                 let measured = measured.unwrap_or(0.0);
@@ -402,8 +572,9 @@ pub fn advance(cpu: &mut Cpu) {
             // shots whose names start with PREFIX shows TV static, as Extreme
             // Assault's briefings do at each cut. A burst of shots catches it.
             "noisy" => {
+                let canvas = canvas_of(cpu);
                 let best = SHOTS.with(|shots| {
-                    shots.borrow().iter().filter(|(shot, _)| shot.starts_with(value)).map(|(_, (w, h, pixels))| static_share((*w, *h, pixels))).fold(0.0, f64::max)
+                    shots.borrow().iter().filter(|(shot, _)| shot.starts_with(value)).map(|(_, (w, h, pixels))| static_share((*w, *h, pixels), canvas)).fold(0.0, f64::max)
                 });
                 // Extreme Assault's static comes in 2x2 blocks, so at most
                 // every second pair of neighbours jumps: it measures about 30%.

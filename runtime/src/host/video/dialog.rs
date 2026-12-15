@@ -281,14 +281,32 @@ struct Held {
     stick: bool,
 }
 
+/// The drawn pointer moved by the mouse's movement, in game pixels, kept on
+/// the 640x480 picture as the game keeps its own.
+fn moved(at: (f32, f32), dx: f32, dy: f32) -> (f32, f32) {
+    ((at.0 + dx).clamp(0.0, 639.99), (at.1 + dy).clamp(0.0, 479.99))
+}
+
+/// Where a click lands: at the drawn pointer when it follows the mouse's
+/// movement, else where the event says.
+fn clicked_at(drawn: bool, pointer: Option<(f32, f32)>, event: &Event) -> (f32, f32) {
+    match pointer {
+        Some(at) if drawn => at,
+        _ => (event.f32_at(28), event.f32_at(32)),
+    }
+}
+
 /// Draws the question over the last frame and leaves it there, for scripted runs.
 pub(super) fn show_once(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) {
     let art = menu_art::MenuArt::load(|name| read_menu_art(cpu, name));
+    let (x, y) = cpu.host.pointer;
     let Some(video) = cpu.host.video.as_mut() else { return };
     let selected = if no.is_empty() { YES } else { NO };
+    // As `run` shows it: the drawn pointer where the game's is.
+    let pointer = video.captured.then_some((x as f32 + 0.5, y as f32 + 0.5));
     match art.as_ref().and_then(|art| video.art_box(art, title, text, [yes, no])) {
         Some(art_box) => {
-            video.draw_art(&art_box, selected, None);
+            video.draw_art(&art_box, selected, pointer);
             video.drop_art(Some(art_box));
         }
         None => video.draw_dialog(&layout(title, text, no.is_empty()), &printable(title), &[printable(yes), printable(no)], selected),
@@ -314,25 +332,41 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
     }
     let title = printable(title);
     let labels = [printable(yes), printable(no)];
-    unsafe {
-        // The game draws its own pointer and hides the system's. The box in
-        // the menus' look draws one like the game's (user, 2026-11-29: "the
-        // mouse cursor of the message is different than the games cursor");
-        // the plain box shows the system's.
-        (video.set_relative)(video.window, false);
-        if art_box.is_none() {
-            (video.show_cursor)();
-        }
-    }
-    video.relative = false;
-    // Where the drawn pointer is, in game pixels, once the mouse moves.
+    // The game draws its own pointer and hides the system's. The box in the
+    // menus' look draws one like the game's (user, 2026-11-29: "the mouse
+    // cursor of the message is different than the games cursor"); the plain
+    // box shows the system's. A DOS game holds the mouse in the window and
+    // moves its pointer by the mouse's movement: the drawn pointer does the
+    // same, from where the game's is, so it shows at once and nothing jumps
+    // (user, 2026-12-15: the cursor was gone while the reset message showed).
+    let drawn = art_box.is_some() && video.captured;
+    // Where the drawn pointer is, in game pixels: from the start when it
+    // follows the game's, else once the mouse moves.
     let mut pointer: Option<(f32, f32)> = None;
+    if drawn {
+        let (x, y) = cpu.host.pointer;
+        pointer = Some((x as f32 + 0.5, y as f32 + 0.5));
+        unsafe { (video.set_relative)(video.window, true) };
+        video.relative = true;
+    } else {
+        unsafe {
+            (video.set_relative)(video.window, false);
+            if art_box.is_none() {
+                (video.show_cursor)();
+            }
+        }
+        video.relative = false;
+    }
     let mut selected = NO;
     let mut held = Held::default();
     // Events for the game once the dialog closes, and the axes' last values.
     let mut later: Vec<Event> = Vec::new();
     let mut axes: [Option<Event>; AXES] = Default::default();
     let mut mouse_on: Option<usize> = None;
+    // The sticks move the drawn pointer as they move the game's in its menus
+    // (user, 2026-12-15: "the controller does not work (as mouse)").
+    let mut sticks = cpu.host.pad.sticks;
+    let mut last = Instant::now();
     let answer = 'dialog: loop {
         let mut event = Event([0; 128]);
         while unsafe { (video.poll_event)(&mut event) } {
@@ -343,8 +377,12 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     (video.open_gamepad)(event.u32_at(16));
                 },
                 EVENT_MOUSE_MOTION => {
-                    pointer = Some((event.f32_at(28), event.f32_at(32)));
-                    if let Some(index) = button_at(&layout, event.f32_at(28), event.f32_at(32)) {
+                    let (x, y) = match pointer {
+                        Some(at) if drawn => moved(at, event.f32_at(36), event.f32_at(40)),
+                        _ => (event.f32_at(28), event.f32_at(32)),
+                    };
+                    pointer = Some((x, y));
+                    if let Some(index) = button_at(&layout, x, y) {
                         selected = index;
                     }
                 }
@@ -352,7 +390,8 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     let button = event.0[24];
                     held.mouse |= 1 << (button & 31);
                     if button == MOUSE_LEFT {
-                        mouse_on = button_at(&layout, event.f32_at(28), event.f32_at(32));
+                        let (x, y) = clicked_at(drawn, pointer, &event);
+                        mouse_on = button_at(&layout, x, y);
                         if let Some(index) = mouse_on {
                             selected = index;
                         }
@@ -367,7 +406,8 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     }
                     held.mouse &= !bit;
                     if button == MOUSE_LEFT {
-                        let on = button_at(&layout, event.f32_at(28), event.f32_at(32));
+                        let (x, y) = clicked_at(drawn, pointer, &event);
+                        let on = button_at(&layout, x, y);
                         if on.is_some() && on == mouse_on {
                             break 'dialog on == Some(YES);
                         }
@@ -435,7 +475,10 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                 EVENT_GAMEPAD_AXIS => {
                     let axis = event.0[20] as usize;
                     let value = i16::from_le_bytes([event.0[24], event.0[25]]) as f32 / i16::MAX as f32;
-                    if axis == 0 {
+                    if axis < 4 {
+                        sticks[axis / 2][axis % 2] = value;
+                    }
+                    if axis == 0 && !drawn {
                         if !held.stick && value.abs() >= STICK_PRESS {
                             held.stick = true;
                             selected = if value < 0.0 { YES } else { NO };
@@ -451,6 +494,18 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                 _ => {}
             }
         }
+        let now = Instant::now();
+        if let Some(at) = pointer.filter(|_| drawn) {
+            let [dx, dy] = gamepad::pointer_motion(sticks, (now - last).as_secs_f32());
+            if (dx, dy) != (0.0, 0.0) {
+                let (x, y) = moved(at, dx, dy);
+                pointer = Some((x, y));
+                if let Some(index) = button_at(&layout, x, y) {
+                    selected = index;
+                }
+            }
+        }
+        last = now;
         if single {
             // A message: its one button is always the chosen one.
             selected = YES;
@@ -465,6 +520,18 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
         }
     };
     unsafe { (video.hide_cursor)() };
+    if drawn {
+        // The game's pointer follows to where the drawn one was, at the mouse
+        // driver's next report, so it doesn't jump back.
+        if let Some((x, y)) = pointer {
+            cpu.host.pointer = (x as u32, y as u32);
+        }
+    } else if video.captured {
+        // Hold the mouse in the window again, as before the box.
+        unsafe { (video.set_relative)(video.window, true) };
+        video.relative = true;
+        video.remainder = (0.0, 0.0);
+    }
     video.drop_art(art_box);
     // The game's frame goes back on screen at its next swap or flip.
     video.shown_frame = None;
@@ -514,6 +581,30 @@ mod tests {
         assert_eq!(ok[0] + ok[2] / 2.0, x + w / 2.0);
         assert_eq!(button_at(&layout, ok[0] + 1.0, ok[1] + 1.0), Some(YES));
         assert_eq!(layout.buttons[NO][2], 0.0);
+    }
+
+    #[test]
+    fn the_drawn_pointer_moves_from_the_games_and_stays_on_the_picture() {
+        assert_eq!(moved((300.5, 200.5), 10.0, -20.0), (310.5, 180.5));
+        assert_eq!(moved((630.5, 5.5), 50.0, -50.0), (639.99, 0.0));
+        // A click lands at the drawn pointer, not where the event says.
+        let mut event = Event([0; 128]);
+        event.set_f32(28, 1.0);
+        event.set_f32(32, 2.0);
+        assert_eq!(clicked_at(true, Some((320.0, 400.0)), &event), (320.0, 400.0));
+        assert_eq!(clicked_at(false, Some((320.0, 400.0)), &event), (1.0, 2.0));
+    }
+
+    #[test]
+    fn the_sticks_move_the_drawn_pointer_as_the_games() {
+        // At rest, or within the dead zone, nothing moves.
+        assert_eq!(gamepad::pointer_motion([[0.1, -0.1], [0.0, 0.0]], 0.05), [0.0, 0.0]);
+        // The left stick fully right and down for 50 ms: 21 pixels each way.
+        let [dx, dy] = gamepad::pointer_motion([[1.0, 1.0], [0.0, 0.0]], 0.05);
+        assert!((dx - 21.0).abs() < 0.01 && (dy - 21.0).abs() < 0.01);
+        // A stall doesn't throw the pointer across the screen.
+        assert_eq!(gamepad::pointer_motion([[-1.0, 0.0], [0.0, 0.0]], 5.0), gamepad::pointer_motion([[-1.0, 0.0], [0.0, 0.0]], 0.1));
+        assert!(gamepad::pointer_motion([[-1.0, 0.0], [0.0, 0.0]], 0.1)[0] < 0.0);
     }
 
     #[test]

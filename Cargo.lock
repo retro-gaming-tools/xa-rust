@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "extreme-assault-rust"
-version = "0.62.0-beta"
+version = "0.7.0-beta"
 dependencies = [
  "extreme-assault-code-xa",
  "extreme-assault-code-xa_1_1",
@@ -153,12 +153,27 @@ name = "recomp-disc"
 version = "0.1.0"
 
 [[package]]
+name = "recomp-host"
+version = "0.1.0"
+
+[[package]]
+name = "recomp-hud"
+version = "0.1.0"
+
+[[package]]
+name = "recomp-msaa"
+version = "0.1.0"
+
+[[package]]
 name = "recomp-runtime"
 version = "0.1.0"
 dependencies = [
  "lewton",
  "libc",
  "recomp-disc",
+ "recomp-host",
+ "recomp-hud",
+ "recomp-msaa",
  "rustysynth",
  "sha2",
 ]

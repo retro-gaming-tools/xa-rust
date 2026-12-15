@@ -22,6 +22,10 @@ pub struct Module {
     pub file: &'static str,
     pub base: u32,
     pub sha256: &'static str,
+    /// `pe::Image::fingerprint` of that file: its code, and the places in its
+    /// data that name places in the code.
+    pub code: &'static str,
+    pub pointers: &'static str,
     /// A program, which starts a program of its own with the DLLs after it.
     /// A port can carry several, such as a game's DOS and Windows versions,
     /// and starts the one the game folder holds.
@@ -50,7 +54,7 @@ pub(crate) fn version_in(game: &Game, place: &str) -> Option<&'static str> {
     } else {
         let program = program_in(game, place);
         let path = find_file(place, program[0].file)?;
-        (sha256_of(&path) == program[0].sha256).then_some(program)?
+        fits(file_fit(&program[0], &path)).then_some(program)?
     };
     Some(program[0].name).filter(|name| !name.is_empty())
 }
@@ -59,24 +63,43 @@ pub(crate) fn version_in(game: &Game, place: &str) -> Option<&'static str> {
 fn programs_on_image(game: &Game, image: &std::path::Path) -> Vec<&'static [Module]> {
     let Ok(mut disc) = host::disc::Disc::open(image) else { return Vec::new() };
     let files = disc.files();
-    let mut found = programs(game);
-    found.retain(|program| {
-        let name = without_tag(program[0].file);
+    best_fitting(programs(game), |module| {
+        let name = without_tag(module.file);
         let places: Vec<String> = std::iter::once(name.to_string()).chain(install_folders().iter().map(|folder| format!("{folder}/{name}"))).collect();
-        let Some(entry) = places.iter().find_map(|place| files.iter().find(|entry| entry.path.eq_ignore_ascii_case(place))) else { return false };
-        disc.read(entry).is_ok_and(|data| {
-            let found: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
-            log_hash(&format!("{} : {}", image.display(), entry.path), data.len(), &found);
-            found == program[0].sha256
-        })
-    });
-    found
+        let Some(entry) = places.iter().find_map(|place| files.iter().find(|entry| entry.path.eq_ignore_ascii_case(place))) else { return Fit::Different("not there") };
+        match disc.read(entry) {
+            Ok(data) => checked_file(module, &format!("{} : {}", image.display(), entry.path), &data),
+            Err(_) => Fit::Different("can't be read"),
+        }
+    })
+}
+
+/// The programs whose first file fits, as `fit_of` finds it: those of a supported
+/// release, or if there are none, those an untested release fits. Two versions
+/// of one program share a name, so the exact build counts first.
+fn best_fitting(all: Vec<&'static [Module]>, mut fit_of: impl FnMut(&Module) -> Fit) -> Vec<&'static [Module]> {
+    let verdicts: Vec<(&'static [Module], Fit)> = all.into_iter().map(|program| (program, fit_of(&program[0]))).collect();
+    let wanted = if verdicts.iter().any(|(_, fit)| *fit == Fit::Supported) { Fit::Supported } else { Fit::Untested };
+    verdicts.into_iter().filter(|(_, fit)| *fit == wanted).map(|(program, _)| program).collect()
+}
+
+/// Whether a folder holds what's at the top of a disc image, its files and folders, as a
+/// copy of that disc does. A copy of the installed game alone, such as one made of a
+/// read-only folder, holds the same programs but not the disc.
+fn holds_disc(folder: &std::path::Path, image: &std::path::Path) -> bool {
+    let Ok(mut disc) = host::disc::Disc::open(image) else { return false };
+    let mut tops: Vec<String> = disc.files().iter().filter_map(|entry| entry.path.split('/').next().map(str::to_string)).collect();
+    tops.sort_unstable_by_key(|top| top.to_ascii_uppercase());
+    tops.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let Ok(here) = std::fs::read_dir(folder) else { return false };
+    let here: Vec<String> = here.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    !tops.is_empty() && tops.iter().all(|top| here.iter().any(|name| name.eq_ignore_ascii_case(top)))
 }
 
 /// Whether the folder has each of these programs, the same builds.
 fn holds(folder: &std::path::Path, wanted: &[&[Module]]) -> bool {
     let folder = folder.to_string_lossy();
-    !wanted.is_empty() && wanted.iter().all(|program| program.iter().all(|module| find_file(&folder, module.file).is_some_and(|path| sha256_of(&path) == module.sha256)))
+    !wanted.is_empty() && wanted.iter().all(|program| program.iter().all(|module| find_file(&folder, module.file).is_some_and(|path| fits(file_fit(module, &path)))))
 }
 
 /// The programs a port carries: each program's module, then its DLLs.
@@ -94,10 +117,19 @@ pub(crate) fn program_in(game: &Game, folder: &str) -> &'static [Module] {
     let all = programs(game);
     let preferred = *PREFERRED_PROGRAM.lock().unwrap();
     let chosen = |program: &&[Module]| preferred.is_some_and(|file| same_program(program[0].file, file));
-    let matches = |program: &&[Module]| find_file(folder, program[0].file).is_some_and(|path| sha256_of(&path) == program[0].sha256);
+    let fit = |program: &&[Module]| find_file(folder, program[0].file).map(|path| file_fit(&program[0], &path));
+    let matches = |program: &&[Module]| fit(program) == Some(Fit::Supported);
+    // Another release with the same code, such as a translation nobody tried.
+    let untested = |program: &&[Module]| fit(program) == Some(Fit::Untested);
     let present = |program: &&[Module]| find_file(folder, program[0].file).is_some();
     let first = |test: &dyn Fn(&&[Module]) -> bool| all.iter().copied().find(|program| test(program));
-    first(&|p| chosen(p) && matches(p)).or_else(|| first(&matches)).or_else(|| first(&|p| chosen(p) && present(p))).or_else(|| first(&present)).unwrap_or(all[0])
+    first(&|p| chosen(p) && matches(p))
+        .or_else(|| first(&matches))
+        .or_else(|| first(&|p| chosen(p) && untested(p)))
+        .or_else(|| first(&untested))
+        .or_else(|| first(&|p| chosen(p) && present(p)))
+        .or_else(|| first(&present))
+        .unwrap_or(all[0])
 }
 
 /// The program file a renderer stands for, when the game's renderers are
@@ -144,7 +176,7 @@ pub(crate) fn renderer_available(game: &Game, folder: &str, index: usize) -> boo
             None => return programs_on_image(game, path).iter().any(|program| same_program(program[0].file, file)),
         }
     }
-    programs(game).iter().any(|program| same_program(program[0].file, file) && find_file(folder, program[0].file).is_some_and(|path| sha256_of(&path) == program[0].sha256))
+    programs(game).iter().any(|program| same_program(program[0].file, file) && find_file(folder, program[0].file).is_some_and(|path| fits(file_fit(&program[0], &path))))
 }
 
 /// The chosen renderer if the folder can run it, or else the first it can.
@@ -155,24 +187,75 @@ pub(crate) fn usable_renderer(game: &Game, folder: &str, chosen: usize) -> usize
     (0..game.renderers.len()).find(|&index| renderer_available(game, folder, index)).unwrap_or(chosen)
 }
 
-fn sha256_of(path: &std::path::Path) -> String {
-    let file = std::fs::read(path).unwrap_or_default();
-    let found: String = Sha256::digest(&file).iter().map(|byte| format!("{byte:02x}")).collect();
-    log_hash(&path.display().to_string(), file.len(), &found);
-    found
+/// Larger than any program of the game: nothing bigger is read as one.
+const LARGEST_PROGRAM: usize = 16 << 20;
+
+/// How a file stands to a module's translated code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// The release translated.
+    Supported,
+    /// Another release, such as a translation, whose code and every address of
+    /// it in its data are the translated one's: the code fits it, and its data
+    /// comes from the player's file. Nobody tried it.
+    Untested,
+    /// Not a file the code fits, and why, for the log.
+    Different(&'static str),
 }
 
-/// Writes a checked file's hash to `recomp.log`, once per file and contents, so
-/// a player's log says which version they have even when it isn't a supported
-/// one. The supported versions' hashes are in the README.
-fn log_hash(place: &str, size: usize, found: &str) {
-    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let key = format!("{place} {found}");
-    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !logged.contains(&key) {
-        crate::runlog::line(&format!("checked {place}: {size} bytes, sha256 {found}"));
-        logged.push(key);
+/// Whether the translated code fits a file of this verdict.
+fn fits(fit: Fit) -> bool {
+    !matches!(fit, Fit::Different(_))
+}
+
+/// How the file with these contents and this SHA-256 stands to the module.
+fn fit(module: &Module, data: &[u8], found: &str) -> Fit {
+    if found == module.sha256 {
+        return Fit::Supported;
     }
+    if module.code.is_empty() {
+        return Fit::Different("the port has no fingerprint of its code");
+    }
+    let image = (data.len() <= LARGEST_PROGRAM).then(|| pe::Image::parse_any(data)).flatten();
+    let Some(mut image) = image else { return Fit::Different("not a program this can read") };
+    image.rebase(module.base);
+    let (code, pointers) = image.fingerprint();
+    if code != module.code {
+        Fit::Different("its code differs")
+    } else if pointers != module.pointers {
+        Fit::Different("its data names other places in the code")
+    } else {
+        Fit::Untested
+    }
+}
+
+/// `checked_file` for a file on disk.
+fn file_fit(module: &Module, path: &std::path::Path) -> Fit {
+    let data = std::fs::read(path).unwrap_or_default();
+    checked_file(module, &path.display().to_string(), &data)
+}
+
+/// Checks a file against a module, and writes its hash and the verdict to the
+/// log, so a player's log says which version they have even when it isn't a
+/// supported one (the supported versions' hashes are in the README). Once per
+/// file and contents, since the launcher checks again whenever the folder changes.
+fn checked_file(module: &Module, place: &str, data: &[u8]) -> Fit {
+    static LOGGED: std::sync::Mutex<Vec<(String, Fit)>> = std::sync::Mutex::new(Vec::new());
+    let found: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = format!("{} {} {place} {found}", module.file, module.sha256);
+    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&(_, verdict)) = logged.iter().find(|(known, _)| *known == key) {
+        return verdict;
+    }
+    let verdict = fit(module, data, &found);
+    let words = match verdict {
+        Fit::Supported => "supported".to_string(),
+        Fit::Untested => "an untested release with the supported one's code".to_string(),
+        Fit::Different(why) => format!("not {}: {why}", without_tag(module.file)),
+    };
+    crate::runlog::line(&format!("checked {place}: {} bytes, sha256 {found}, {words}", data.len()));
+    logged.push((key, verdict));
+    verdict
 }
 
 /// Folders of an unpacked disc whose files the game's installer copied to the
@@ -261,6 +344,8 @@ fn report_crashes(title: &'static str) {
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod fit_tests;
 
 /// What the run chose, at the top of `recomp.log`.
 fn log_settings(game: &Game, settings: &Settings, folder: &str, command: &str) {
@@ -276,7 +361,14 @@ fn log_settings(game: &Game, settings: &Settings, folder: &str, command: &str) {
     crate::runlog::line(&format!("switches: {}", on(switches)));
     let off: Vec<&str> = game.mods.iter().zip(&settings.mods).filter(|(_, on)| !**on).map(|((file, _, _, _), _)| *file).collect();
     crate::runlog::line(&format!("mods off: {}", on(off)));
-    crate::runlog::line(&format!("scale {}, fullscreen {}, vsync {}, Glide on the processor {}", settings.scale, settings.fullscreen, settings.vsync, settings.processor));
+    crate::runlog::line(&format!(
+        "3D height {}, aspect {}, fullscreen {}, vsync {}, Glide on the processor {}",
+        settings.height,
+        host::aspect::NAMES.get(settings.aspect).copied().unwrap_or("?"),
+        settings.fullscreen,
+        settings.vsync,
+        settings.processor
+    ));
     crate::runlog::line(&format!("command: {command}"));
     crate::runlog::line("--- the game's output ---");
 }
@@ -352,7 +444,7 @@ pub(crate) fn holds_programs_itself(game: &Game, folder: &std::path::Path) -> bo
         }
         Some(path)
     };
-    programs(game).iter().any(|program| program.iter().all(|module| direct(module.file).is_some_and(|path| sha256_of(&path) == module.sha256)))
+    programs(game).iter().any(|program| program.iter().all(|module| direct(module.file).is_some_and(|path| fits(file_fit(module, &path)))))
 }
 
 /// Whether the folder holds a repacked game (see `Repack`): not a game folder itself, with
@@ -402,9 +494,7 @@ fn copy_over(from: &std::path::Path, to: &std::path::Path) -> Result<(), String>
 /// The port's programs that a folder holds, by their contents.
 fn programs_in(game: &Game, folder: &std::path::Path) -> Vec<&'static [Module]> {
     let folder = folder.to_string_lossy();
-    let mut found = programs(game);
-    found.retain(|program| find_file(&folder, program[0].file).is_some_and(|path| sha256_of(&path) == program[0].sha256));
-    found
+    best_fitting(programs(game), |module| find_file(&folder, module.file).map_or(Fit::Different("not there"), |path| file_fit(module, &path)))
 }
 
 /// Makes the folder a repacked game runs in, unless that's done: the CD's image unpacked,
@@ -414,7 +504,9 @@ fn programs_in(game: &Game, folder: &std::path::Path) -> Vec<&'static [Module]> 
 pub(crate) fn assemble_repack(game: &Game, repack: &Repack, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
     check_image(game, &repack.image).map_err(|problem| format!("{} can't use this disc image:\n{}\n\n{problem}", game.title, repack.image.display()))?;
     let base = host::launcher::files_folder().unwrap_or_default();
-    let (target, done) = target_for(&base, &programs_in(game, &repack.install));
+    // Put together earlier only if the disc's files are there too: a copy of the installed
+    // game alone has the same programs and no CD (the zone `repack` ran in one, 2026-12-12).
+    let (target, done) = target_with(&base, &programs_in(game, &repack.install), &|folder| holds_disc(folder, &repack.image));
     if !done {
         if target.exists() {
             return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
@@ -434,21 +526,40 @@ pub(crate) fn check_files(game: &Game, folder: &str) -> Result<(), String> {
 }
 
 fn check_folder(game: &Game, folder: &str) -> Result<(), String> {
+    folder_fit(game, folder).map(|_| ())
+}
+
+/// Whether a folder or disc image passes its check with a release nobody tried
+/// (`Fit::Untested`), for the launcher's warning. A repacked game is its installed game.
+pub(crate) fn untested_in(game: &Game, place: &str) -> bool {
+    let path = std::path::Path::new(place);
+    if let Some(repack) = repack_in(game, path) {
+        return folder_fit(game, &repack.install.display().to_string()) == Ok(true);
+    }
+    match host::disc::is_image(path) {
+        true => image_fit(game, path) == Ok(true),
+        false => folder_fit(game, place) == Ok(true),
+    }
+}
+
+/// `check_folder`, telling whether the folder holds a release nobody tried.
+fn folder_fit(game: &Game, folder: &str) -> Result<bool, String> {
     let mut missing = Vec::new();
     let mut different = Vec::new();
+    let mut untested = false;
     for module in program_in(game, folder) {
         match find_file(folder, module.file) {
             None => missing.push(module.file),
-            Some(path) => {
-                if sha256_of(&path) != module.sha256 {
-                    different.push(without_tag(module.file));
-                }
-            }
+            Some(path) => match file_fit(module, &path) {
+                Fit::Supported => {}
+                Fit::Untested => untested = true,
+                Fit::Different(_) => different.push(without_tag(module.file)),
+            },
         }
     }
     let missing: Vec<&str> = missing.into_iter().map(without_tag).collect();
     if missing.is_empty() && different.is_empty() {
-        return Ok(());
+        return Ok(untested);
     }
     let absolute = std::fs::canonicalize(folder).map_or(folder.to_string(), |path| path.display().to_string());
     let mut text = format!("{} can't start, because of the files in this folder:\n{absolute}\n", game.title);
@@ -470,12 +581,20 @@ fn check_folder(game: &Game, folder: &str) -> Result<(), String> {
 /// Checks a disc image as `check_files` checks a folder, with a reason short
 /// enough for the launcher.
 pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<(), String> {
+    image_fit(game, image).map(|_| ())
+}
+
+/// `check_image`, telling whether the image holds a release nobody tried. A
+/// supported program on the image counts before an untested one.
+fn image_fit(game: &Game, image: &std::path::Path) -> Result<bool, String> {
     let mut disc = host::disc::Disc::open(image).map_err(|_| "Not a disc image this can read".to_string())?;
     let files = disc.files();
     // The count tells a disc of something else from an image that couldn't
     // be read: that one has no files at all.
     let mut problem = format!("Not this game's disc ({} files)", files.len());
+    let mut untested_found = false;
     'programs: for program in programs(game) {
+        let mut untested = false;
         for module in program {
             let name = without_tag(module.file);
             let places: Vec<String> = std::iter::once(name.to_string()).chain(install_folders().iter().map(|folder| format!("{folder}/{name}"))).collect();
@@ -483,14 +602,22 @@ pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<(), St
                 continue 'programs;
             };
             let data = disc.read(entry).map_err(|_| "The disc image is damaged".to_string())?;
-            let found: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
-            log_hash(&format!("{} : {}", image.display(), entry.path), data.len(), &found);
-            if found != module.sha256 {
-                problem = "This disc is a different version".to_string();
-                continue 'programs;
+            match checked_file(module, &format!("{} : {}", image.display(), entry.path), &data) {
+                Fit::Supported => {}
+                Fit::Untested => untested = true,
+                Fit::Different(_) => {
+                    problem = "This disc is a different version".to_string();
+                    continue 'programs;
+                }
             }
         }
-        return Ok(());
+        if !untested {
+            return Ok(false);
+        }
+        untested_found = true;
+    }
+    if untested_found {
+        return Ok(true);
     }
     Err(problem)
 }
@@ -505,6 +632,11 @@ pub(crate) fn unpack_target(game: &Game, image: &std::path::Path) -> (std::path:
 }
 
 fn target_for(base: &std::path::Path, wanted: &[&[Module]]) -> (std::path::PathBuf, bool) {
+    target_with(base, wanted, &|_| true)
+}
+
+/// `target_for`, where a folder counts as done only if `also` says so too.
+fn target_with(base: &std::path::Path, wanted: &[&[Module]], also: &dyn Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
     let own = own_folder_name();
     let plain = base.join(&own);
     let Some(first) = wanted.first() else { return (plain, false) };
@@ -514,7 +646,7 @@ fn target_for(base: &std::path::Path, wanted: &[&[Module]]) -> (std::path::PathB
     // A copy made earlier stays in use, with its saves, even if the first name
     // has become free since; also one an earlier build made in `game`.
     let earlier = [base.join(PLAIN_FOLDER), base.join(format!("{PLAIN_FOLDER}-{version}"))];
-    if let Some(copy) = [&plain, &named, &earlier[0], &earlier[1]].into_iter().find(|folder| holds(folder, wanted)) {
+    if let Some(copy) = [&plain, &named, &earlier[0], &earlier[1]].into_iter().find(|folder| holds(folder, wanted) && also(folder)) {
         return (copy.clone(), true);
     }
     (if plain.exists() { named } else { plain }, false)
@@ -616,8 +748,8 @@ pub(crate) fn choose_cd_music(image: &std::path::Path, target: &std::path::Path)
 }
 
 /// The game's reset of its controls, and a folder unpacked before the
-/// controller came, leave the disc's bindings (forward and back on a/z,
-/// height on the left stick). Those get the controller's again at each
+/// controller came, leave the disc's bindings (forward and back on a/z, a/y
+/// on the German disc, height on the left stick). Those get the controller's again at each
 /// start; bindings the player chose in Controls Setup stay.
 fn restore_controller(folder: &str) {
     let Some(config) = find_file(folder, "INIT.CFG") else { return };
@@ -680,15 +812,19 @@ fn reset_message(german: bool) -> (&'static str, &'static str) {
     }
 }
 
+/// The disc's bindings, which the game's reset brings back too: forward and
+/// back on a and z, or a and y on the German disc, where a German keyboard
+/// has y (user, 2026-12-12: no message after a reset in the German game).
 fn is_disc_binding(text: &str) -> bool {
     let has = |wanted: &str| text.lines().any(|line| line.trim().eq_ignore_ascii_case(wanted));
-    has("FORBACK=KEY@<NO_KEY>@a@z") && has("HEIGHT=JOY@<NO_KEY>@Y_AXES_1_N")
+    (has("FORBACK=KEY@<NO_KEY>@a@z") || has("FORBACK=KEY@<NO_KEY>@a@y")) && has("HEIGHT=JOY@<NO_KEY>@Y_AXES_1_N")
 }
 
 #[cfg(test)]
 #[test]
 fn only_the_discs_bindings_are_replaced() {
     assert!(is_disc_binding("STEERING=NORMAL\r\nFORBACK=KEY@<NO_KEY>@a@z\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\n"));
+    assert!(is_disc_binding("LANGUAGE=GERMAN\r\nSTEERING=NORMAL\r\nFORBACK=KEY@<NO_KEY>@a@y\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\n"), "the German disc's");
     assert!(!is_disc_binding("FORBACK=JOY@<NO_KEY>@Y_AXES_1_N\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_2_N\r\n"));
     assert!(!is_disc_binding("FORBACK=KEY@<NO_KEY>@w@s\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\n"));
 }
@@ -815,6 +951,13 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<boo
         hits: HashMap::new(),
         error_function: None,
     };
+    // Where guest memory and the runtime's state lie, for a crash report's addresses.
+    println!(
+        "memory: guest {:p} to {:p}, the game thread's host heap at {:p}",
+        cpu.memory,
+        cpu.memory.wrapping_add(1 << 32),
+        &*cpu.host as *const host::State
+    );
     let errors = cpu.host.script.steps.front().and_then(|step| step.strip_prefix("errors:").map(str::to_string));
     if let Some(address) = errors {
         cpu.host.script.steps.pop_front();
@@ -904,16 +1047,26 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<boo
 /// What the player chose, on the command line or in the launcher.
 pub struct Settings {
     pub folder: String,
-    /// How many times 640x480 3D is drawn at, from 1 to 6.
-    pub scale: u32,
+    /// The height asked for 3D (480 to 2880), or `host::aspect::DISPLAY_HEIGHT`
+    /// (0) for the display's own; what is drawn is the nearest the aspect
+    /// offers (`host::aspect::fit_height`), and its width follows from it.
+    pub height: usize,
+    /// The picture's shape, an index into `host::aspect::NAMES`: Auto, the display's own
+    /// size, unless chosen (`host::aspect::DEFAULT`). The launcher's one *3D resolution* row
+    /// sets it with the height (`host::aspect::choices`).
+    pub aspect: usize,
     pub fullscreen: bool,
-    /// Whether each picture waits for the display's refresh, so none is torn.
+    /// Whether each picture waits for the display's refresh, so none is torn. Off by default.
     pub vsync: bool,
     /// Whether Glide is drawn by the processor, only as `--drawing=processor` asks: the
     /// graphics card draws it otherwise, where it has OpenGL 3.3.
     pub processor: bool,
     /// Anisotropic filtering on the graphics card: 1 (off), 2, 4, 8 or 16.
     pub anisotropy: u32,
+    /// Anti-aliasing of Glide on the graphics card, samples per pixel: 1 (off, the default), 2, 4
+    /// or 8 (`recomp_msaa`). The launcher's *Anti-aliasing* row, `--msaa=N`, or the hotkey's last
+    /// choice.
+    pub msaa: i32,
     /// Whether settings, `recomp.log` and unpacked discs go to the XDG folders (Linux).
     pub xdg: bool,
     /// Whether later starts go straight into the game, past the launcher.
@@ -957,7 +1110,6 @@ fn command_with_choices(game: &Game, settings: &Settings) -> String {
     words.join(" ")
 }
 
-pub const DEFAULT_SCALE: u32 = 3;
 pub const DEFAULT_ANISOTROPY: u32 = 16;
 
 /// The nearest offered anisotropy at or below `wanted`: 1 (off), 2, 4, 8 or 16.
@@ -965,19 +1117,30 @@ pub fn anisotropy_step(wanted: u32) -> u32 {
     [16, 8, 4, 2].into_iter().find(|&step| wanted >= step).unwrap_or(1)
 }
 
-/// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
+/// Reads `[folder] [--height=480 to 2880, the nearest the aspect offers] [--scale=N, the same as 480·N] [--aspect=4:3|16:10|16:9|21:9|auto, auto the display's own size, 4:3 when only a size is given] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
 /// [--mod-off=NAME] [--mod-on=NAME] [--add-patch=FILE] [--play] [game switches]`.
-fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
+pub(crate) fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
-    let scale = arguments.iter().find_map(|argument| argument.strip_prefix("--scale=")?.parse().ok());
+    // `--scale=N` and `RECOMP_SCALE` (the tool's `zoneCheck.scale`) are the
+    // earlier versions' way, 480·N high.
+    let height = arguments.iter().find_map(|argument| argument.strip_prefix("--height=")?.parse::<usize>().ok());
+    let scale = arguments.iter().find_map(|argument| argument.strip_prefix("--scale=")?.parse::<usize>().ok());
     let scale = scale.or_else(|| std::env::var("RECOMP_SCALE").ok()?.parse().ok());
+    let height = height.or(scale.map(|scale| 480 * scale)).map_or(host::aspect::DISPLAY_HEIGHT, |height| height.clamp(host::aspect::LOWEST, host::aspect::HIGHEST));
+    // Auto is the display's own size, so a size given alone means 4:3, as it
+    // did before there were shapes (the zones' `zoneCheck.scale`).
+    let unshaped = if height == host::aspect::DISPLAY_HEIGHT { host::aspect::DEFAULT } else { 0 };
     Settings {
         folder: arguments.iter().find(|argument| !argument.starts_with("--")).cloned().unwrap_or_else(|| default_folder(game)),
-        scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
+        height,
+        aspect: arguments.iter().find_map(|argument| host::aspect::index_of(argument.strip_prefix("--aspect=")?)).unwrap_or(unshaped),
         fullscreen: has("--fullscreen"),
-        vsync: !has("--vsync=off"),
+        // Off unless asked for or saved: the launcher's VSync row and the F7 hotkey turn it on
+        // (user, 2026-12-11; it was on by default before).
+        vsync: has("--vsync=on"),
         processor: has("--drawing=processor"),
         anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
+        msaa: recomp_msaa::from_arguments(arguments).unwrap_or(1),
         xdg: host::launcher::xdg_on(),
         skip_launcher: false,
         switches: game.switches.iter().map(|(name, _, _)| has(name)).collect(),
@@ -1028,7 +1191,11 @@ pub fn run(game: &'static Game) {
         }
     }
     // The graphics code reads these when the game opens its window.
-    std::env::set_var("RECOMP_SCALE", settings.scale.to_string());
+    std::env::set_var("RECOMP_HEIGHT", settings.height.to_string());
+    // Only Glide is drawn wider (`host::aspect`): the software renderer stays 4:3.
+    let software = game.renderers.get(settings.renderer).is_some_and(|(_, label)| label.eq_ignore_ascii_case("Software"));
+    let aspect = if software { 0 } else { settings.aspect };
+    std::env::set_var("RECOMP_ASPECT", host::aspect::NAMES[aspect.min(host::aspect::NAMES.len() - 1)]);
     if settings.fullscreen {
         std::env::set_var("RECOMP_FULLSCREEN", "1");
     }
@@ -1038,6 +1205,10 @@ pub fn run(game: &'static Game) {
     }
     if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
         std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());
+    }
+    // The player's own RECOMP_MSAA wins, as it does for tests.
+    if std::env::var_os("RECOMP_MSAA").is_none() {
+        std::env::set_var("RECOMP_MSAA", settings.msaa.to_string());
     }
     // The player's own RECOMP_GLIDE wins, as it does for tests.
     if settings.processor && std::env::var_os("RECOMP_GLIDE").is_none() {
@@ -1080,7 +1251,8 @@ pub fn run(game: &'static Game) {
     if !game.install.is_empty() && !has_saves {
         let _ = std::fs::create_dir(std::path::Path::new(&folder).join("SAVEGAME"));
     }
-    let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
+    // Named, so that a crash report tells the game's thread from a library's.
+    let thread = std::thread::Builder::new().name("game".to_string()).stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
     if thread.expect("couldn't start the game's thread").join().is_err() {
         crate::runlog::line("the game exited with code 1 after the error above");
         std::process::exit(1);
@@ -1099,7 +1271,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let module = |name: &'static str, contents: &str| {
             let sha256 = Sha256::digest(contents.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            [Module { file: "XA.EXE", base: 0, sha256: Box::leak(sha256.into_boxed_str()), program: true, name }]
+            [Module { file: "XA.EXE", base: 0, sha256: Box::leak(sha256.into_boxed_str()), code: "", pointers: "", program: true, name }]
         };
         let (english, german) = (module("English CD 1.1.0", "english"), module("German CD 1.0.1", "german"));
         let own = own_folder_name();
@@ -1123,7 +1295,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("loader-test-earlier-copies-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let sha256 = Sha256::digest(b"german").iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        let german = [Module { file: "XA.EXE", base: 0, sha256: Box::leak(sha256.into_boxed_str()), program: true, name: "German CD 1.0.1" }];
+        let german = [Module { file: "XA.EXE", base: 0, sha256: Box::leak(sha256.into_boxed_str()), code: "", pointers: "", program: true, name: "German CD 1.0.1" }];
         let own = base.join(own_folder_name());
         // Another port's `game` doesn't push this disc to a second name.
         std::fs::create_dir_all(base.join("game")).unwrap();

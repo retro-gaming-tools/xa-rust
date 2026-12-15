@@ -69,10 +69,10 @@ impl Player {
         let _ = std::fs::remove_dir_all(&root);
         let beside = root.join("program");
         std::fs::create_dir_all(&beside).unwrap();
-        TEST_PROGRAM_FOLDER.with(|folder| *folder.borrow_mut() = Some(beside.clone()));
+        recomp_host::settings::set_program_folder_for_tests(Some(beside.clone()));
         let module = |file: &'static str, contents: &str, name: &'static str| {
             let sha256: String = Sha256::digest(contents.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
-            loader::Module { file, base: 0, sha256: Box::leak(sha256.into_boxed_str()), program: true, name }
+            loader::Module { file, base: 0, sha256: Box::leak(sha256.into_boxed_str()), code: "", pointers: "", program: true, name }
         };
         let modules = vec![
             module("XA_3DFX.EXE@1.1", ENGLISH[0].1, "English CD 1.1.0"),
@@ -146,11 +146,13 @@ impl Player {
     fn settings(&self, folder: &Path) -> Settings {
         Settings {
             folder: folder.display().to_string(),
-            scale: 3,
+            height: crate::host::aspect::DISPLAY_HEIGHT,
+            aspect: crate::host::aspect::DEFAULT,
             fullscreen: false,
             vsync: true,
             processor: false,
             anisotropy: crate::loader::DEFAULT_ANISOTROPY,
+            msaa: 1,
             xdg: false,
             skip_launcher: false,
             switches: Vec::new(),
@@ -337,10 +339,14 @@ fn an_old_settings_file_counts_only_for_this_games_folder() {
 
     write_old(&theirs);
     let ignored = player.next_launch();
-    assert_eq!((ignored.folder.as_str(), ignored.scale), ("", 3));
+    assert_eq!((ignored.folder.as_str(), ignored.height), ("", crate::host::aspect::DISPLAY_HEIGHT));
     write_old(&ours);
     let taken = player.next_launch();
-    assert_eq!((Path::new(&taken.folder), taken.scale), (ours.as_path(), 5));
+    // An old file's `scale=5` is 2400 high; with no `aspect=` it is Auto, which draws at
+    // the display's own size (user, 2026-12-14), 1440 high with no display known.
+    assert_eq!((Path::new(&taken.folder), taken.height), (ours.as_path(), 2400));
+    assert_eq!(crate::host::aspect::fit_height(taken.aspect, None, taken.height), 1440);
+    assert_eq!(crate::host::aspect::size_for(taken.aspect, Some((1920, 1080)), taken.height), (1920, 1080));
 }
 
 #[test]
@@ -352,10 +358,72 @@ fn a_saved_cpu_drawing_no_longer_counts() {
     let text = format!("{SETTINGS_HEADER}folder={}\nscale=5\ndrawing=processor\n", installed.display());
     std::fs::write(player.beside.join(settings_file()), text).unwrap();
     let settings = player.next_launch();
-    assert_eq!((settings.scale, settings.processor), (5, false));
+    assert_eq!((settings.height, settings.processor), (2400, false));
     save(&player.game, &settings);
     let saved = std::fs::read_to_string(player.beside.join(settings_file())).unwrap();
     assert!(!saved.contains("drawing="), "{saved}");
+}
+
+#[test]
+fn the_aspect_ratio_is_kept_for_next_launch() {
+    let player = Player::new("aspect");
+    let installed = player.root.join("installed");
+    player.folder(&installed, ENGLISH);
+    // A settings file from before shapes: the default, Auto (the display's own size).
+    let text = format!("{SETTINGS_HEADER}folder={}\nscale=3\n", installed.display());
+    std::fs::write(player.beside.join(settings_file()), text).unwrap();
+    let mut settings = player.next_launch();
+    assert_eq!((settings.aspect, settings.height), (crate::host::aspect::DEFAULT, 1440));
+    assert_eq!(crate::host::aspect::NAMES[settings.aspect], "Auto");
+    settings.aspect = crate::host::aspect::index_of("21:9").unwrap();
+    settings.height = 1080;
+    save(&player.game, &settings);
+    let saved = std::fs::read_to_string(player.beside.join(settings_file())).unwrap();
+    assert!(saved.contains("aspect=21:9\n") && saved.contains("height=1080\n") && !saved.contains("scale="), "{saved}");
+    let again = player.next_launch();
+    assert_eq!((again.aspect, again.height), (settings.aspect, 1080));
+}
+
+/// A first start has no height of its own: it takes the display's (user,
+/// 2026-12-13: the Steam Deck got 1440p), and keeps doing so until the
+/// player picks one, also after the launcher saved.
+#[test]
+fn a_fresh_start_keeps_the_displays_height() {
+    let player = Player::new("fresh-height");
+    let installed = player.root.join("installed");
+    player.folder(&installed, ENGLISH);
+    let text = format!("{SETTINGS_HEADER}folder={}\n", installed.display());
+    std::fs::write(player.beside.join(settings_file()), text).unwrap();
+    let settings = player.next_launch();
+    assert_eq!(settings.height, crate::host::aspect::DISPLAY_HEIGHT);
+    save(&player.game, &settings);
+    let saved = std::fs::read_to_string(player.beside.join(settings_file())).unwrap();
+    assert!(saved.contains("height=0\n"), "{saved}");
+    let again = player.next_launch();
+    assert_eq!(again.height, crate::host::aspect::DISPLAY_HEIGHT);
+    assert_eq!(crate::host::aspect::size_for(again.aspect, Some((1280, 800)), again.height), (1280, 800));
+}
+
+/// A row changed and then left with Quit stays changed next time (user, 2026-12-12).
+#[test]
+fn quitting_the_launcher_keeps_the_settings() {
+    let player = Player::new("quit");
+    let installed = player.root.join("installed");
+    player.folder(&installed, ENGLISH);
+    let text = format!("{SETTINGS_HEADER}folder={}\nheight=1080\nfullscreen=0\n", installed.display());
+    std::fs::write(player.beside.join(settings_file()), text).unwrap();
+    let mut settings = player.next_launch();
+    assert_eq!((settings.height, settings.fullscreen), (1080, false));
+    settings.height = 1440;
+    settings.fullscreen = true;
+    assert!(matches!(close(&player.game, settings, false), Outcome::Quit));
+    let again = player.next_launch();
+    assert_eq!((again.height, again.fullscreen), (1440, true));
+    // Start keeps them as before.
+    let mut settings = again;
+    settings.height = 720;
+    assert!(matches!(close(&player.game, settings, true), Outcome::Start(_)));
+    assert_eq!(player.next_launch().height, 720);
 }
 
 /// The folder of a repacked game, as the player picks it, is the whole game: the installed
@@ -423,6 +491,28 @@ fn a_repacked_game_keeps_its_saves_and_is_found_again() {
     assert_eq!(Path::new(&again.folder), std::fs::canonicalize(&package).unwrap());
     assert_eq!(player.start(&again), runs);
     assert_eq!(contents(&runs, "SAVEGAME/P0L01M02.BIN"), "progress");
+}
+
+/// A copy of the installed game alone beside the program (as a read-only install's copy, or
+/// an earlier run of the install picked on its own, leaves) has the repack's programs but no
+/// CD: the repack is put together in a folder of its own, not run in that copy with no disc.
+#[test]
+fn a_copy_of_the_installed_game_alone_isnt_taken_for_the_repack() {
+    let player = Player::new("repack-stale");
+    let package = player.package("package", &[("XA_3DFX.EXE", PATCHED[0].1), ("XA.EXE", PATCHED[1].1)], &[("XA_3DFX.EXE", ENGLISH[0].1), ("XA.EXE", ENGLISH[1].1), ("LEVEL.DAT", "from the disc")]);
+    let stale = player.own_folder("");
+    player.folder(&stale, &[("XA_3DFX.EXE", PATCHED[0].1), ("XA.EXE", PATCHED[1].1), ("NOTES.TXT", "the copy's")]);
+    let mut settings = player.settings(Path::new(""));
+    player.pick(&mut settings, &package);
+
+    let runs = player.start(&settings);
+    assert_ne!(runs, stale);
+    assert_eq!(contents(&runs, "XA_3DFX.EXE"), PATCHED[0].1);
+    assert_eq!(contents(&runs, "LEVEL.DAT"), "from the disc");
+    // The copy is left as it was, and the next start finds the repack's own folder again.
+    assert_eq!(contents(&stale, "NOTES.TXT"), "the copy's");
+    assert!(!stale.join("LEVEL.DAT").exists());
+    assert_eq!(player.start(&settings), runs);
 }
 
 /// The parts of a repack picked on their own are what they were before: the installed game is

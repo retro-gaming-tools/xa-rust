@@ -3938,7 +3938,7 @@ pub fn f_010d19eb(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010d1a70(cpu: &mut Cpu) {
+pub fn o_010d1a70(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10d1a70); }
  let mut pc: u32 = 0x10d1a70;
  loop { match pc {
@@ -4658,7 +4658,7 @@ pub fn f_010d215c(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010d21c9(cpu: &mut Cpu) {
+pub fn o_010d21c9(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10d21c9); }
  let mut pc: u32 = 0x10d21c9;
  loop { match pc {
@@ -6455,7 +6455,7 @@ pub fn f_010d35c6(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010d35f1(cpu: &mut Cpu) {
+pub fn o_010d35f1(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10d35f1); }
  let mut pc: u32 = 0x10d35f1;
  loop { match pc {
@@ -6470,7 +6470,7 @@ pub fn f_010d35f1(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010d3604(cpu: &mut Cpu) {
+pub fn o_010d3604(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10d3604); }
  let mut pc: u32 = 0x10d3604;
  loop { match pc {
@@ -11983,7 +11983,7 @@ pub fn f_010d6508(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010d6588(cpu: &mut Cpu) {
+pub fn o_010d6588(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10d6588); }
  let mut pc: u32 = 0x10d6588;
  loop { match pc {
@@ -12570,7 +12570,7 @@ pub fn f_010d6b82(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010d6bb9(cpu: &mut Cpu) {
+pub fn o_010d6bb9(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10d6bb9); }
  let mut pc: u32 = 0x10d6bb9;
  loop { match pc {
