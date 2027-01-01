@@ -1,0 +1,35 @@
+tab: Controls
+row: Device | < Controller >
+row: Reset to defaults | 
+row: Calibrate joystick | Off
+row: Forward and back | < left stick y - >
+row: Turn | < right stick x + >
+row: Strafe | < left stick x + >
+row: Strafe left | None
+row: Strafe right | None
+row: Height | None
+row: Climb | RT
+row: Sink | LT
+row: Fire | A
+row: Rocket | X
+row: Select target | B
+row: Select target, key 2 | None
+row: Change weapon | Y
+row: Smart bomb | LB
+row: Freeze bomb | RB
+row: Radar zoom | None
+row: Look left | D-pad left
+row: Look right | D-pad right
+row: Look up | D-pad up
+row: Look down | D-pad down
+row: Look back | None
+row: Outside view | None
+row: Cockpit on and off | None
+row: Displays on and off | None
+row: Menu (Escape) | Start
+row: Answer yes | Back
+row: Next mission (F12) | None
+row: Start game | 
+row: Quit | 
+footer: Controls in a mission; the menus stay the same
+footer: Enter: set   Left/Right: turn round   Del: none

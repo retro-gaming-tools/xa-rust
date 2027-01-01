@@ -1,0 +1,10 @@
+[package]
+name = "recomp-input"
+version = "0.1.0"
+edition = "2021"
+description = "Joysticks for a recompiled game, in one copy for every runtime: flight sticks, throttles and pedals, which of their axes and buttons does what, and the player's own choices."
+
+# Standard library only, so every runtime, its own copy or the shared one, can
+# use it offline without a new crate in the build image. SDL is reached through
+# the runtime's own symbol loader, as the runtime does.
+[dependencies]

@@ -1305,6 +1305,27 @@ mod tests {
         assert!(!frames_the_screen(&vec![UNWRITTEN; WIDTH * HEIGHT]));
     }
 
+    /// The sky over area 1's mission 4 at 21:9: one triangle with a level top
+    /// edge across the whole canvas. Widened, the edge is a hair off level,
+    /// and the rows from 19 down were left out, so the HUD added up to white
+    /// there (XA-5).
+    #[test]
+    fn a_wide_triangle_with_a_level_edge_is_drawn_to_its_tip() {
+        const CANVAS: usize = 1138;
+        const SCALE: usize = 3;
+        let (width, height) = (CANVAS * SCALE, HEIGHT * SCALE);
+        let corner = |x: f32, y: f32, w: f32| Vertex { x, y, r: 255.0, g: 255.0, b: 255.0, a: 255.0, oow: 1.0 / w, ..Vertex::default() };
+        let sky = [corner(566.625, 102.1875, 32475.0), corner(0.0, 0.0, 18636.0), corner(1138.0, 0.0, 18636.0)];
+        let mut state = State::default();
+        state.clip = [0, 0, CANVAS as i32, HEIGHT as i32];
+        let (mut color, mut depth) = (vec![0u32; width * height], vec![f32::INFINITY; width * height]);
+        let mut batch = Batch::default();
+        batch.push(&state, widen(sky, WIDEN / SCALE as f32));
+        batch.draw(Screen { color: &mut color, depth: &mut depth, width, height, scale: SCALE, pool: &super::super::pool::Pool::new(1) });
+        let missing: Vec<usize> = (0..102 * SCALE).filter(|row| color[row * width + 567 * SCALE] == 0).collect();
+        assert!(missing.is_empty(), "rows {:?} to {:?} of the middle column aren't drawn", missing.first(), missing.last());
+    }
+
     #[test]
     fn mip_level_as_a_voodoo() {
         use super::super::glide_raster::voodoo_lod;

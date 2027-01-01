@@ -76,8 +76,9 @@ pub fn button_step(button: u8) -> Option<i32> {
     }
 }
 
-/// The tab `step` places from `current`, wrapping round.
-pub fn stepped(tabs: &[Tab], current: Tab, step: i32) -> Tab {
+/// The tab `step` places from `current`, wrapping round. For any type of tab, as a port with a
+/// tab the others haven't got has a type of its own (Extreme Assault's *Controls*).
+pub fn stepped<T: Copy + PartialEq>(tabs: &[T], current: T, step: i32) -> T {
     let at = tabs.iter().position(|tab| *tab == current).unwrap_or(0) as i32;
     tabs[(at + step).rem_euclid(tabs.len() as i32) as usize]
 }
@@ -89,19 +90,51 @@ pub const BADGE_WIDTH: f32 = 18.0;
 const GAP: f32 = 2.0;
 const PADDING: f32 = 5.0;
 
-/// A tab's width: its label in the small font, with some room each side.
-fn width(tab: Tab) -> f32 {
-    font::SMALL.text_width(tab.label()) + 2.0 * PADDING
+/// How closely the bar is set: the room at each side of a label, between two tabs, and for a mark.
+struct Spacing {
+    padding: f32,
+    gap: f32,
+    badge: f32,
+}
+
+const USUAL: Spacing = Spacing { padding: PADDING, gap: GAP, badge: BADGE_WIDTH };
+/// For labels that don't fit otherwise, as six tabs' don't.
+const CLOSE: Spacing = Spacing { padding: 1.5, gap: 1.0, badge: 14.0 };
+
+impl Spacing {
+    fn of(labels: &[&str]) -> Spacing {
+        let room = WIDTH - 2.0 * (MARGIN + USUAL.badge + USUAL.gap);
+        if USUAL.total(labels) <= room { USUAL } else { CLOSE }
+    }
+
+    /// A tab's width: its label in the small font, with some room each side.
+    fn width(&self, label: &str) -> f32 {
+        font::SMALL.text_width(label) + 2.0 * self.padding
+    }
+
+    fn total(&self, labels: &[&str]) -> f32 {
+        labels.iter().map(|label| self.width(label)).sum::<f32>() + self.gap * labels.len().saturating_sub(1) as f32
+    }
+}
+
+fn labels(tabs: &[Tab]) -> Vec<&'static str> {
+    tabs.iter().map(|tab| tab.label()).collect()
 }
 
 /// The tabs' rectangles for a bar whose top is `top`, in a row centred between the two marks.
 pub fn areas(tabs: &[Tab], top: f32) -> Vec<[f32; 4]> {
-    let total: f32 = tabs.iter().map(|tab| width(*tab)).sum::<f32>() + GAP * tabs.len().saturating_sub(1) as f32;
-    let mut x = (WIDTH - total) / 2.0;
-    tabs.iter()
-        .map(|tab| {
-            let area = [x, top, width(*tab), BAR_HEIGHT];
-            x += width(*tab) + GAP;
+    areas_of(&labels(tabs), top)
+}
+
+/// The same for a port with tabs of its own, by their labels.
+pub fn areas_of(labels: &[&str], top: f32) -> Vec<[f32; 4]> {
+    let spacing = Spacing::of(labels);
+    let mut x = (WIDTH - spacing.total(labels)) / 2.0;
+    labels
+        .iter()
+        .map(|label| {
+            let area = [x, top, spacing.width(label), BAR_HEIGHT];
+            x += area[2] + spacing.gap;
             area
         })
         .collect()
@@ -109,12 +142,26 @@ pub fn areas(tabs: &[Tab], top: f32) -> Vec<[f32; 4]> {
 
 /// The marks for LB (left) and RB (right).
 pub fn badges(top: f32) -> [[f32; 4]; 2] {
-    [[MARGIN, top, BADGE_WIDTH, BAR_HEIGHT], [WIDTH - MARGIN - BADGE_WIDTH, top, BADGE_WIDTH, BAR_HEIGHT]]
+    marks(&USUAL, top)
+}
+
+/// The same beside the tabs with these labels (`areas_of`), which may leave them less room.
+pub fn badges_of(labels: &[&str], top: f32) -> [[f32; 4]; 2] {
+    marks(&Spacing::of(labels), top)
+}
+
+fn marks(spacing: &Spacing, top: f32) -> [[f32; 4]; 2] {
+    [[MARGIN, top, spacing.badge, BAR_HEIGHT], [WIDTH - MARGIN - spacing.badge, top, spacing.badge, BAR_HEIGHT]]
 }
 
 /// The tab under a point, if any.
 pub fn at(tabs: &[Tab], top: f32, x: f32, y: f32) -> Option<usize> {
-    areas(tabs, top).iter().position(|[left, top, width, height]| (*left..left + width).contains(&x) && (*top..top + height).contains(&y))
+    at_of(&labels(tabs), top, x, y)
+}
+
+/// The same for tabs with these labels (`areas_of`).
+pub fn at_of(labels: &[&str], top: f32, x: f32, y: f32) -> Option<usize> {
+    areas_of(labels, top).iter().position(|[left, top, width, height]| (*left..left + width).contains(&x) && (*top..top + height).contains(&y))
 }
 
 #[cfg(test)]
@@ -179,6 +226,25 @@ mod tests {
         for pair in areas.windows(2) {
             assert!(pair[0][0] + pair[0][2] <= pair[1][0]);
         }
+    }
+
+    #[test]
+    fn six_tabs_move_closer_and_five_stay_as_they_were() {
+        let six = ["Main", "Graphics", "Sound", "Controls", "Hotkeys", "Advanced"];
+        let areas = areas_of(&six, TOP);
+        let [left_mark, right_mark] = badges_of(&six, TOP);
+        assert!(areas[0][0] > left_mark[0] + left_mark[2], "{areas:?}");
+        assert!(areas[5][0] + areas[5][2] < right_mark[0], "{areas:?}");
+        for (area, label) in areas.iter().zip(six) {
+            assert!(area[2] >= font::SMALL.text_width(label) + 2.0, "{label}");
+            assert_eq!(at_of(&six, TOP, area[0] + area[2] / 2.0, TOP + 5.0), six.iter().position(|other| *other == label));
+        }
+        assert!(areas.windows(2).all(|pair| pair[0][0] + pair[0][2] < pair[1][0]));
+        assert!(font::SMALL.text_width("LB") <= left_mark[2]);
+        // Five tabs, the most any other port has, keep the marks and the room they had.
+        let five = labels(&Tab::ALL);
+        assert_eq!(badges_of(&five, TOP), badges(TOP));
+        assert_eq!(areas_of(&five, TOP)[0][2], font::SMALL.text_width("Main") + 2.0 * PADDING);
     }
 
     #[test]

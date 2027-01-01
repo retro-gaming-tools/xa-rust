@@ -4,7 +4,7 @@
 //! 8x8 font, works with the mouse, the keyboard and a controller, and keeps the
 //! choices for next time.
 
-use crate::host::{aspect, disc, hotkeys};
+use crate::host::{aspect, disc, fm_music, hotkeys, joystick};
 use crate::host::video::{symbol, Event};
 use crate::loader::{self, Game, Settings};
 use crate::sys;
@@ -17,9 +17,12 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::Mutex;
 
 mod message;
+mod tab;
+use tab::Tab;
 // The bitmap fonts and the tab bar's behaviour are the host crate's, the same in every port.
 use recomp_host::font;
-use recomp_host::tabs::{self, Tab};
+use recomp_host::scaling;
+use recomp_host::tabs;
 
 /// Where the tab bar sits: 4 pixels under the header's plate.
 const BAR_TOP: f32 = PLATE[1] + PLATE[3] + 4.0;
@@ -36,6 +39,7 @@ const EVENT_QUIT: u32 = 0x100;
 const EVENT_KEY_DOWN: u32 = 0x300;
 const EVENT_MOUSE_MOTION: u32 = 0x400;
 const EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
+const EVENT_MOUSE_WHEEL: u32 = 0x403;
 const EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651;
 const EVENT_GAMEPAD_ADDED: u32 = 0x653;
 const EVENT_DROP_FILE: u32 = 0x1000;
@@ -163,13 +167,14 @@ fn shift_held() -> bool {
     }
 }
 
-/// Reads the hotkeys from the saved settings, for every start, the launcher's or not.
+/// Reads the hotkeys and the controls from the saved settings, for every start, the
+/// launcher's or not.
 pub fn load_hotkeys(game: &Game) {
     let beside = read_beside_program(game);
     let Some(text) = beside.or_else(|| settings_path(game).and_then(|path| std::fs::read_to_string(path).ok())) else { return };
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
-            hotkeys::read_setting(key.trim(), value);
+            let _ = hotkeys::read_setting(key.trim(), value) || joystick::read_setting(key.trim(), value);
         }
     }
 }
@@ -218,9 +223,13 @@ enum Row {
     Scale,
     /// Anti-aliasing of Glide on the graphics card (`recomp_msaa`): Off, 2x, 4x, 8x.
     Msaa,
+    /// What plays the game's MIDI music (`host::fm_music`).
+    MidiMusic,
     Display,
+    /// *Fit to screen* or *Actual size* (`recomp_host::scaling`).
+    Scaling,
     Renderer,
-    /// Whether each picture waits for the display's refresh. The F7 hotkey changes it in play.
+    /// Whether each picture waits for the display's refresh. The F9 hotkey changes it in play.
     Vsync,
     Language,
     Switch(usize),
@@ -234,6 +243,14 @@ enum Row {
     Hotkey(usize),
     /// Puts every hotkey back to its default.
     HotkeysReset,
+    /// Which device the Controls tab shows: the controller or the joysticks.
+    Device,
+    /// What an axis or button of it does (`joystick::FUNCTIONS`): Enter waits for it.
+    Joystick(usize),
+    /// Puts every one of them back to its default.
+    JoystickReset,
+    /// Measures how far the joystick's axes really go: Enter starts it.
+    Calibrate,
     /// Start and Quit are in the footer of every tab, after the tab's rows.
     Start,
     Quit,
@@ -242,7 +259,8 @@ enum Row {
 /// What the player picked or dropped, as the game's place: a disc image stays
 /// as it is, any other file stands for the folder it's in, and a folder inside
 /// the game, such as the one holding the program on a copy of a disc, stands
-/// for the folder above it when only that one has the game's files.
+/// for the folder above it when only that one has the game's files. A folder
+/// beside a repacked game's parts doesn't (`loader::is_inside_game`).
 fn game_place(game: &Game, picked: &str) -> String {
     let path = std::path::Path::new(picked);
     if disc::is_image(path) && disc::Disc::open(path).is_ok() {
@@ -263,7 +281,7 @@ fn game_place(game: &Game, picked: &str) -> String {
         }
     }
     match folder.parent() {
-        Some(above) if !passes(&folder) && passes(above) => above.display().to_string(),
+        Some(above) if !passes(&folder) && loader::is_inside_game(game, &folder, above) => above.display().to_string(),
         _ => folder.display().to_string(),
     }
 }
@@ -655,10 +673,16 @@ fn message_backdrop(sdl: &Sdl, game: &Game) {
     draw_title(sdl, game);
 }
 
+/// What follows the title in the header: ` - RUST - version`, but ` - RUST` alone in the pictures
+/// of the README (`snapshot`), so that a release doesn't make them stale (user, 2026-12-20).
+fn header_rest(version: &str, picture: bool) -> String {
+    if picture { " - RUST".to_string() } else { format!(" - RUST - {version}") }
+}
+
 /// The line reads `TITLE - RUST - version` in every port.
 fn draw_title(sdl: &Sdl, game: &Game) {
     let title = game.title.to_uppercase();
-    let rest = format!(" - RUST - {}", game.version);
+    let rest = header_rest(game.version, TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed));
     let left = (WIDTH - (title.chars().count() + rest.chars().count()) as f32 * CHARACTER) / 2.0;
     sdl.write(left, TITLE_TOP, &title, VALUE);
     sdl.write(left + title.chars().count() as f32 * CHARACTER, TITLE_TOP, &rest, DIM);
@@ -817,13 +841,32 @@ pub(crate) fn save_setting(title: &str, key: &str, value: &str) {
     let _ = std::fs::write(&path, with_setting(&text, key, value));
 }
 
+/// Keeps what the controller and the joysticks do, changed in the game, where
+/// `save_setting` keeps its choice.
+pub(crate) fn save_controls(title: &str) {
+    let beside = settings_beside_program().filter(|path| path.exists());
+    let Some(path) = beside.or_else(|| settings_path_for(title)) else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| SETTINGS_HEADER.to_string());
+    if let Err(problem) = std::fs::write(&path, with_controls(&text, &joystick::setting_lines())) {
+        println!("controls: not saved to {}: {problem}", path.display());
+    }
+}
+
+/// The settings' text with these lines for the controls in place of its own.
+fn with_controls(text: &str, lines: &str) -> String {
+    let others = text.lines().filter(|line| !joystick::is_setting(line)).map(|line| format!("{line}\n"));
+    others.chain([lines.to_string()]).collect()
+}
+
 /// Fills in what the last run chose, where the command line didn't say.
 fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
     let arguments_gave_renderer = std::env::args().any(|argument| argument.starts_with("--renderer="));
     let arguments_gave_language = std::env::args().any(|argument| argument.starts_with("--language="));
     let arguments_gave_vsync = std::env::args().any(|argument| argument.starts_with("--vsync="));
     let arguments_gave_aspect = std::env::args().any(|argument| argument.starts_with("--aspect="));
+    let arguments_gave_midi_music = std::env::args().any(|argument| argument.starts_with("--midi-music="));
     let arguments_gave_msaa = std::env::args().any(|argument| argument.starts_with("--msaa="));
+    let arguments_gave_scaling = std::env::args().any(|argument| argument.starts_with("--scaling="));
     let beside = read_beside_program(game);
     let Some(text) = beside.or_else(|| settings_path(game).and_then(|path| std::fs::read_to_string(path).ok())) else { return };
     for line in text.lines() {
@@ -840,10 +883,12 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
             }
             "aspect" if !arguments_gave_aspect => settings.aspect = aspect::index_of(value).unwrap_or(settings.aspect),
             "fullscreen" => settings.fullscreen = value.trim() == "1",
+            "scaling" if !arguments_gave_scaling => settings.actual_size = scaling::named(value),
             "vsync" if !arguments_gave_vsync => settings.vsync = value.trim() != "0",
             "msaa" if !arguments_gave_msaa => settings.msaa = recomp_msaa::step(value.trim().parse().unwrap_or(settings.msaa)),
+            "midi_music" if !arguments_gave_midi_music => settings.midi_music = fm_music::MidiMusic::named(value).unwrap_or(settings.midi_music),
             "skip_launcher" => settings.skip_launcher = value.trim() == "1",
-            name if hotkeys::read_setting(name, value) => {}
+            name if hotkeys::read_setting(name, value) || joystick::read_setting(name, value) => {}
             "renderer" if !arguments_gave_renderer => settings.renderer = loader::find_choice(game.renderers, value.trim()).unwrap_or(settings.renderer),
             "language" if !arguments_gave_language => settings.language = loader::find_choice(game.languages, value.trim()).unwrap_or(settings.language),
             name => {
@@ -867,13 +912,15 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
 fn save(game: &Game, settings: &Settings) {
     let aspect = aspect::NAMES.get(settings.aspect).copied().unwrap_or(aspect::NAMES[0]);
     let mut text = format!(
-        "{SETTINGS_HEADER}folder={}\nheight={}\naspect={aspect}\nfullscreen={}\nvsync={}\nmsaa={}\n",
+        "{SETTINGS_HEADER}folder={}\nheight={}\naspect={aspect}\nfullscreen={}\nvsync={}\nmsaa={}\nmidi_music={}\n",
         absolute(&settings.folder),
         settings.height,
         settings.fullscreen as u8,
         settings.vsync as u8,
-        settings.msaa
+        settings.msaa,
+        settings.midi_music.name()
     );
+    text.push_str(&format!("scaling={}\n", scaling::name(settings.actual_size)));
     if let Some((_, label)) = game.renderers.get(settings.renderer) {
         text.push_str(&format!("renderer={label}\n"));
     }
@@ -888,6 +935,7 @@ fn save(game: &Game, settings: &Settings) {
     }
     text.push_str(&format!("skip_launcher={}\n", settings.skip_launcher as u8));
     text.push_str(&hotkeys::setting_lines());
+    text.push_str(&joystick::setting_lines());
     // The "Files kept" row moves the settings, and later logs and unpacked discs; this run's
     // log stays where it was opened.
     if settings.xdg != xdg_on() {
@@ -924,7 +972,7 @@ const ROWS_BOTTOM: f32 = FOOTER_TOP - 4.0;
 /// whose switches, mods or files put rows there.
 fn tabs(game: &Game) -> Vec<Tab> {
     let mut shown = vec![Tab::Main];
-    shown.extend([Tab::Graphics, Tab::Sound, Tab::Hotkeys, Tab::Advanced].into_iter().filter(|tab| rows(game, *tab, "").len() > FOOTER_ROWS));
+    shown.extend([Tab::Graphics, Tab::Sound, Tab::Controls, Tab::Hotkeys, Tab::Advanced].into_iter().filter(|tab| rows(game, *tab, "").len() > FOOTER_ROWS));
     shown
 }
 
@@ -951,7 +999,7 @@ fn rows(game: &Game, tab: Tab, folder: &str) -> Vec<Row> {
             rows.extend(mods(tab));
         }
         Tab::Graphics => {
-            rows.extend([Row::Scale, Row::Msaa, Row::Display]);
+            rows.extend([Row::Scale, Row::Msaa, Row::Display, Row::Scaling]);
             if game.renderers.len() > 1 {
                 rows.push(Row::Renderer);
             }
@@ -960,8 +1008,15 @@ fn rows(game: &Game, tab: Tab, folder: &str) -> Vec<Row> {
             rows.extend(mods(tab));
         }
         Tab::Sound => {
+            rows.push(Row::MidiMusic);
             rows.extend(switches(tab));
             rows.extend(mods(tab));
+        }
+        Tab::Controls => {
+            // The reset above the functions: as the last row it was out of sight (user,
+            // 2026-12-25: "why is there no reset to defaults in the controller tab").
+            rows.extend([Row::Device, Row::JoystickReset, Row::Calibrate]);
+            rows.extend((0..joystick::FUNCTIONS.len()).map(Row::Joystick));
         }
         Tab::Hotkeys => {
             rows.extend((0..hotkeys::HOTKEYS.len()).map(Row::Hotkey));
@@ -1046,9 +1101,23 @@ fn mod_label(game: &Game, index: usize) -> (&'static str, Tab) {
     (label, if tab == Tab::Main && game.mods[index].3 { Tab::Advanced } else { tab })
 }
 
-/// A row's rectangle. A tab's rows get shorter when there are too many to fit at the usual
+/// How many rows the Controls tab shows at once, at the usual height.
+const SCROLL_ROWS: usize = 7;
+
+/// The first row the Controls tab shows after `selected` was chosen among `count` rows: moved
+/// only as far as needed. Start and Quit, past them, move nothing.
+fn scrolled(first: usize, selected: usize, count: usize) -> usize {
+    let last = count.saturating_sub(SCROLL_ROWS);
+    if selected >= count {
+        return first.min(last);
+    }
+    first.clamp((selected + 1).saturating_sub(SCROLL_ROWS), selected).min(last)
+}
+
+/// A row's rectangle; an empty one for a row scrolled out of sight, `first` being the first one
+/// in sight. Other tabs' rows get shorter when there are too many to fit at the usual
 /// height, down to a little more than the font; Start and Quit have the footer.
-fn row_area(rows: &[Row], index: usize, tab: Tab) -> [f32; 4] {
+fn row_area(rows: &[Row], index: usize, tab: Tab, first: usize) -> [f32; 4] {
     match rows[index] {
         Row::Start => return [MARGIN, FOOTER_TOP, START_WIDTH, FOOTER_HEIGHT],
         Row::Quit => {
@@ -1058,6 +1127,12 @@ fn row_area(rows: &[Row], index: usize, tab: Tab) -> [f32; 4] {
         _ => {}
     }
     let top = if tab == Tab::Main { MAIN_ROWS_TOP } else { ROWS_TOP };
+    if tab == Tab::Controls {
+        if !(first..first + SCROLL_ROWS).contains(&index) {
+            return [MARGIN, top, 0.0, 0.0];
+        }
+        return [MARGIN, top + (index - first) as f32 * (ROW_HEIGHT + ROW_GAP), WIDTH - 2.0 * MARGIN, ROW_HEIGHT];
+    }
     let count = rows.len().saturating_sub(FOOTER_ROWS).max(1);
     let pitch = ((ROWS_BOTTOM - top) / count as f32).min(ROW_HEIGHT + ROW_GAP);
     let gap = (pitch * ROW_GAP / (ROW_HEIGHT + ROW_GAP)).max(1.0);
@@ -1072,7 +1147,9 @@ fn label_of(game: &Game, row: Row) -> &'static str {
         Row::Patch => PATCH_LABEL,
         Row::Scale => "3D resolution",
         Row::Msaa => "Anti-aliasing",
+        Row::MidiMusic => "MIDI music",
         Row::Display => "Display",
+        Row::Scaling => scaling::ROW,
         Row::Renderer => "Renderer",
         Row::Vsync => "VSync",
         Row::Language => "Text language",
@@ -1081,7 +1158,10 @@ fn label_of(game: &Game, row: Row) -> &'static str {
         Row::Files => "Files kept",
         Row::SkipLauncher => "Skip launcher next time",
         Row::Hotkey(index) => hotkeys::HOTKEYS[index].label,
-        Row::HotkeysReset => "Reset to defaults",
+        Row::HotkeysReset | Row::JoystickReset => "Reset to defaults",
+        Row::Device => "Device",
+        Row::Calibrate => "Calibrate joystick",
+        Row::Joystick(index) => joystick::FUNCTIONS[index].label,
         Row::Start => "Start game",
         Row::Quit => "Quit",
     }
@@ -1090,7 +1170,7 @@ fn label_of(game: &Game, row: Row) -> &'static str {
 /// The tab bar: the tabs, the open one lit, and the marks that say LB and RB change tabs.
 fn draw_tab_bar(sdl: &Sdl, tabs: &[Tab], open: Tab) {
     // No line under the bar (user, 2026-12-11): the open tab is the lit one.
-    for (area, tab) in tabs::areas(tabs, BAR_TOP).into_iter().zip(tabs) {
+    for (area, tab) in tabs::areas_of(&tab::labels(tabs), BAR_TOP).into_iter().zip(tabs) {
         let [x, y, width, _] = area;
         let is_open = *tab == open;
         sdl.rect(area, if is_open { SELECTED } else { PANEL }, true);
@@ -1098,7 +1178,7 @@ fn draw_tab_bar(sdl: &Sdl, tabs: &[Tab], open: Tab) {
         let label = tab.label();
         sdl.write_small(x + (width - font::SMALL.text_width(label)) / 2.0, y + 1.0, label, if is_open { GOOD } else { DIM });
     }
-    for (area, label) in tabs::badges(BAR_TOP).into_iter().zip(["LB", "RB"]) {
+    for (area, label) in tabs::badges_of(&tab::labels(tabs), BAR_TOP).into_iter().zip(["LB", "RB"]) {
         sdl.rect(area, DIM, false);
         sdl.write_small(area[0] + (area[2] - font::SMALL.text_width(label)) / 2.0, area[1] + 1.0, label, DIM);
     }
@@ -1118,7 +1198,7 @@ fn draw_info(sdl: &Sdl, settings: &Settings, status: &(String, bool)) {
 /// The hint under the footer on tabs without a line of their own.
 const TAB_HINT: [&str; 2] = ["LB/RB or Q/E: change tab", "Arrows/d-pad, Enter/A, Esc: back"];
 
-fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, selected: usize, tab: Tab, tabs: &[Tab], waiting: bool) {
+fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, selected: usize, tab: Tab, tabs: &[Tab], waiting: bool, sticks: &joystick::Shown, first: usize) {
     unsafe {
         sdl.color(BACKGROUND);
         (sdl.clear)(sdl.renderer);
@@ -1130,10 +1210,12 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
     if tab == Tab::Main {
         draw_info(sdl, settings, status);
     }
-    let keys = hotkeys::all();
     for (index, row) in all.iter().enumerate() {
-        let area = row_area(&all, index, tab);
+        let area = row_area(&all, index, tab, first);
         let [x, top, width, height] = area;
+        if width == 0.0 {
+            continue;
+        }
         sdl.rect(area, if index == selected { SELECTED } else { PANEL }, true);
         if index == selected {
             sdl.rect(area, BORDER, false);
@@ -1147,62 +1229,124 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
         let left = MARGIN + 4.0;
         let label = label_of(game, *row);
         let centred = x + (width - text_font.text_width(label)) / 2.0;
+        // What is greyed out has nothing to choose: its label and value are dim.
+        let greyed = match row {
+            Row::SkipLauncher => !status.1,
+            Row::Scale => fixed_resolution(game, settings),
+            Row::Msaa => !card_draws(game, settings),
+            _ => false,
+        };
+        let right = right_text(game, settings, status, *row, waiting && index == selected, sticks);
         match row {
-            Row::Folder | Row::File => sdl.write_row(left, line, label, TEXT),
-            Row::Patch => {
-                sdl.write_row(left, line, PATCH_LABEL, TEXT);
-                sdl.write_right(line, PATCH_ACTION, DIM);
-            }
-            Row::SkipLauncher if !status.1 => {
-                // Offered only once the game folder checks out.
-                sdl.write_row(left, line, label, DIM);
-                sdl.write_right(line, "Off", DIM);
-            }
-            Row::Hotkey(hotkey) => {
-                sdl.write_row(left, line, label, TEXT);
-                let value = if waiting && index == selected { HOTKEY_WAITING.to_string() } else { hotkeys::display_name(keys[*hotkey]) };
-                sdl.write_right(line, &value, VALUE);
-            }
-            Row::Scale if fixed_resolution(game, settings) => {
-                // Greyed out, with no arrows: there's nothing to choose.
-                sdl.write_row(left, line, label, DIM);
-                sdl.write_right(line, "640 x 480", DIM);
-            }
-            Row::Msaa if !card_draws(game, settings) => {
-                sdl.write_row(left, line, label, DIM);
-                sdl.write_right(line, "Off", DIM);
-            }
-            Row::HotkeysReset => sdl.write_row(centred, line, label, TEXT),
+            Row::HotkeysReset | Row::JoystickReset => sdl.write_row(centred, line, label, TEXT),
             Row::Quit => sdl.write(centred, line, label, TEXT),
             Row::Start => sdl.write(centred, line, label, if status.1 { GOOD } else { DIM }),
             _ => {
-                sdl.write_row(left, line, label, TEXT);
-                sdl.write_right(line, &value_text(game, *row, settings).unwrap_or_default(), VALUE);
+                sdl.write_row(left, line, label, if greyed { DIM } else { TEXT });
+                if let Some(right) = right {
+                    // The patch row's action is dim: it isn't a value.
+                    let dim = greyed || *row == Row::Patch;
+                    sdl.write_right(line, &right, if dim { DIM } else { VALUE });
+                }
             }
         }
     }
-    // A warning takes the place of the two hint lines, which are the least needed.
-    let lines = match (tab, warning) {
-        (Tab::Main, Some([first, second])) => [(first.as_str(), VALUE), (second.as_str(), VALUE)],
-        (Tab::Main, None) if all.get(selected) == Some(&Row::Patch) => {
-            // The port never downloads it: the player does, from here.
-            [("Pick or drop xa_r110.zip, from", DIM), (super::rtpatch::DOWNLOAD, VALUE)]
-        }
-        (Tab::Main, None) => {
-            let keys = if !status.1 { message::PROBLEM_HINT } else { "Arrows/d-pad, Enter/A, Esc to quit" };
-            [("Drop a disc image or folder here", DIM), (keys, DIM)]
-        }
-        (Tab::Hotkeys, _) if waiting => [(HOTKEY_WAITING_HINT[0], VALUE), (HOTKEY_WAITING_HINT[1], DIM)],
-        (Tab::Hotkeys, _) => [(HOTKEY_HINT[0], DIM), (HOTKEY_HINT[1], DIM)],
-        (Tab::Graphics, _) if fixed_resolution(game, settings) => [("Software draws 3D at 640 x 480", DIM), (TAB_HINT[1], DIM)],
-        _ => [(TAB_HINT[0], DIM), (TAB_HINT[1], DIM)],
-    };
-    for (index, (text, colour)) in lines.iter().enumerate() {
+    if tab == Tab::Controls {
+        // How far down the list is, beside the rows.
+        let (count, height) = ((all.len() - FOOTER_ROWS) as f32, SCROLL_ROWS as f32 * (ROW_HEIGHT + ROW_GAP) - ROW_GAP);
+        sdl.rect([WIDTH - MARGIN + 2.0, ROWS_TOP, 2.0, height], PANEL, true);
+        sdl.rect([WIDTH - MARGIN + 2.0, ROWS_TOP + height * first as f32 / count, 2.0, height * SCROLL_ROWS as f32 / count], BORDER, true);
+    }
+    for (index, (text, colour)) in footer_lines(game, settings, status, warning, tab, all.get(selected).copied(), waiting, sticks).iter().enumerate() {
         sdl.write_small((WIDTH - font::SMALL.text_width(text)) / 2.0, HEIGHT - 29.0 + index as f32 * 12.0, text, *colour);
     }
     if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
         unsafe { (sdl.present)(sdl.renderer) };
     }
+}
+
+/// What a row shows at its right, between its arrows or as its action: what `draw` writes there,
+/// and what `fingerprint` lists. `waiting_here` is a row that awaits its new key or control.
+fn right_text(game: &Game, settings: &Settings, status: &(String, bool), row: Row, waiting_here: bool, sticks: &joystick::Shown) -> Option<String> {
+    match row {
+        Row::Patch => Some(PATCH_ACTION.to_string()),
+        // Offered only once the game folder checks out.
+        Row::SkipLauncher if !status.1 => Some("Off".to_string()),
+        Row::Hotkey(_) if waiting_here => Some(HOTKEY_WAITING.to_string()),
+        Row::Joystick(_) if waiting_here => Some(JOYSTICK_WAITING.to_string()),
+        Row::Device => Some(format!("< {} >", sticks.which.label())),
+        Row::Calibrate => Some(sticks.calibration_text()),
+        Row::Joystick(index) if sticks.turns_round(index) => Some(format!("< {} >", sticks.text(index))),
+        Row::Joystick(index) => Some(sticks.text(index)),
+        Row::Hotkey(hotkey) => Some(hotkeys::display_name(hotkeys::all()[hotkey])),
+        // Greyed out, with no arrows: there's nothing to choose.
+        Row::Scale if fixed_resolution(game, settings) => Some("640 x 480".to_string()),
+        Row::Msaa if !card_draws(game, settings) => Some("Off".to_string()),
+        _ => value_text(game, row, settings),
+    }
+}
+
+/// The two lines under the footer. A warning takes the place of the hints, which are the least
+/// needed. `chosen` is the selected row, which has a hint of its own for the patch.
+fn footer_lines(game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, tab: Tab, chosen: Option<Row>, waiting: bool, sticks: &joystick::Shown) -> [(String, (u8, u8, u8)); 2] {
+    let line = |text: &str, colour| (text.to_string(), colour);
+    match (tab, warning) {
+        (Tab::Main, Some([first, second])) => [line(first, VALUE), line(second, VALUE)],
+        (Tab::Main, None) if chosen == Some(Row::Patch) => {
+            // The port never downloads it: the player does, from here.
+            [line("Pick or drop xa_r110.zip, from", DIM), line(super::rtpatch::DOWNLOAD, VALUE)]
+        }
+        (Tab::Main, None) => {
+            let keys = if !status.1 { message::PROBLEM_HINT } else { "Arrows/d-pad, Enter/A, Esc to quit" };
+            [line("Drop a disc image or folder here", DIM), line(keys, DIM)]
+        }
+        (Tab::Controls, _) if chosen == Some(Row::Calibrate) => {
+            let [first, second] = sticks.calibration_hints();
+            [line(first, VALUE), line(second, DIM)]
+        }
+        (Tab::Controls, _) => {
+            let function = match chosen {
+                Some(Row::Joystick(index)) => Some(index),
+                _ => None,
+            };
+            if let Some(index) = function.filter(|_| waiting) {
+                return [line(joystick::FUNCTIONS[index].prompt, VALUE), line(JOYSTICK_CANCEL_HINT, DIM)];
+            }
+            [(shorten_to(&sticks.device_text(function), SMALL_LONGEST), VALUE), line(JOYSTICK_HINT, DIM)]
+        }
+        (Tab::Hotkeys, _) if waiting => [line(HOTKEY_WAITING_HINT[0], VALUE), line(HOTKEY_WAITING_HINT[1], DIM)],
+        (Tab::Hotkeys, _) => [line(HOTKEY_HINT[0], DIM), line(HOTKEY_HINT[1], DIM)],
+        (Tab::Graphics, _) if chosen == Some(Row::Scaling) => {
+            let display_sized = !fixed_resolution(game, settings) && settings.height == aspect::DISPLAY_HEIGHT;
+            [line(scaling::hint(settings.actual_size, display_sized), DIM), line(TAB_HINT[1], DIM)]
+        }
+        (Tab::Graphics, _) if fixed_resolution(game, settings) => [line("Software draws 3D at 640 x 480", DIM), line(TAB_HINT[1], DIM)],
+        _ => [line(TAB_HINT[0], DIM), line(TAB_HINT[1], DIM)],
+    }
+}
+
+/// A text of what a tab's picture shows, saved beside it as `NAME.txt` and kept in the README's
+/// `release/launcher-rows/` folder: one line per row (label, then its right side) and per
+/// footer line, and for the main tab the tabs, the status and the look (this launcher's colours
+/// are constants, not a `launcherTheme`). It has no version: the picture doesn't either.
+/// `./port check` compares it with a fresh one, so a picture that no longer shows the launcher
+/// is found (`tools/check-launcher-pictures.py`). The game folder's path is left out, as it
+/// differs from run to run.
+fn fingerprint(game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, tab: Tab, tabs: &[Tab], selected: usize, waiting: bool, sticks: &joystick::Shown) -> String {
+    let all = rows(game, tab, &settings.folder);
+    let mut text = format!("tab: {}\n", tab.label());
+    if tab == Tab::Main {
+        let look = [BACKGROUND, PANEL, SELECTED, BORDER, TEXT, VALUE, GOOD, DIM, ACCENT].map(|(r, g, b)| format!("{r:02x}{g:02x}{b:02x}")).join(",");
+        text += &format!("title: {}\ntabs: {}\nstatus: {}\ntheme: {look}\n", game.title.to_uppercase(), tabs.iter().map(|tab| tab.label()).collect::<Vec<_>>().join(", "), status.0);
+    }
+    for (index, row) in all.iter().enumerate() {
+        let right = right_text(game, settings, status, *row, waiting && index == selected, sticks).unwrap_or_default();
+        text += &format!("row: {} | {}\n", label_of(game, *row), right);
+    }
+    for (line, _) in footer_lines(game, settings, status, warning, tab, all.get(selected).copied(), waiting, sticks) {
+        text += &format!("footer: {line}\n");
+    }
+    text
 }
 
 /// Set while `snapshot` draws, so the drawing stays in the renderer to be read.
@@ -1215,6 +1359,14 @@ static TAKING_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub fn snapshot(game: &Game, settings: &Settings) {
     let Ok(script) = std::env::var("RECOMP_SCRIPT") else { return };
     let Some(name) = script.split_whitespace().find_map(|step| step.strip_prefix("launcher:")) else { return };
+    // The texts of an earlier run go, so that a tab the launcher no longer has leaves none.
+    let out = std::env::var("RECOMP_OUT").unwrap_or_else(|_| ".".to_string());
+    for entry in std::fs::read_dir(&out).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        if file.starts_with(name) && file.ends_with(".txt") && file.get(name.len()..name.len() + 1).is_none_or(|next| next == "." || next == "-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let Some(sdl) = Sdl::open(game) else {
         println!("no window for the launcher's picture");
         return;
@@ -1222,9 +1374,17 @@ pub fn snapshot(game: &Game, settings: &Settings) {
     let tabs = tabs(game);
     let all = rows(game, Tab::Main, &settings.folder);
     let start = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
+    let status = folder_status(game, &settings.folder);
+    let sticks = joystick::Shown::example();
+    // The picture of one tab, and the text of what it shows beside it.
+    let picture = |name: &str, tab: Tab, selected: usize, waiting: bool| {
+        draw(&sdl, game, settings, &status, &None, selected, tab, &tabs, waiting, &sticks, 0);
+        save_picture(&sdl, name);
+        let text = fingerprint(game, settings, &status, &None, tab, &tabs, selected, waiting, &sticks);
+        let _ = std::fs::write(format!("{out}/{name}.txt"), text);
+    };
     TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
-    draw(&sdl, game, settings, &folder_status(game, &settings.folder), &None, start, Tab::Main, &tabs, false);
-    save_picture(&sdl, name);
+    picture(name, Tab::Main, start, false);
     if let Some(text) = problem_text(game, &settings.folder) {
         println!("launcher message: {text}");
         message::draw(&sdl, game, "Game files", &message::lines(&text), 0, message::BACK, None);
@@ -1233,8 +1393,7 @@ pub fn snapshot(game: &Game, settings: &Settings) {
     // Each other tab as NAME-graphics.png and so on; the hotkeys waiting for a key, which
     // has the longest texts.
     for tab in tabs.iter().skip(1) {
-        draw(&sdl, game, settings, &folder_status(game, &settings.folder), &None, 0, *tab, &tabs, *tab == Tab::Hotkeys);
-        save_picture(&sdl, &format!("{name}-{}", tab.label().to_lowercase()));
+        picture(&format!("{name}-{}", tab.label().to_lowercase()), *tab, 0, *tab == Tab::Hotkeys);
     }
     TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
     sdl.close();
@@ -1304,7 +1463,9 @@ fn value_text(game: &Game, row: Row, settings: &Settings) -> Option<String> {
         }
         Row::Msaa if !card_draws(game, settings) => return None,
         Row::Msaa => recomp_msaa::LABELS[recomp_msaa::choice_of(settings.msaa)].to_string(),
+        Row::MidiMusic => settings.midi_music.label().to_string(),
         Row::Display => (if settings.fullscreen { "Fullscreen" } else { "Window" }).to_string(),
+        Row::Scaling => scaling::label(settings.actual_size).to_string(),
         Row::Renderer => game.renderers.get(settings.renderer)?.1.to_string(),
         Row::Vsync => (if settings.vsync { "On" } else { "Off" }).to_string(),
         Row::Language => game.languages.get(settings.language)?.1.to_string(),
@@ -1319,9 +1480,13 @@ fn value_text(game: &Game, row: Row, settings: &Settings) -> Option<String> {
 
 /// The step a click at `x` on a row means: down on its `<`, up on its `>`, and
 /// otherwise what Enter does.
-fn click_step(game: &Game, row: Row, settings: &Settings, x: f32) -> i32 {
+fn click_step(game: &Game, row: Row, settings: &Settings, x: f32, sticks: &joystick::Shown) -> i32 {
     let right = WIDTH - MARGIN - 4.0;
-    let Some(text) = value_text(game, row, settings) else { return 0 };
+    let text = match row {
+        Row::Joystick(index) if sticks.turns_round(index) => Some(format!("< {} >", sticks.text(index))),
+        _ => value_text(game, row, settings),
+    };
+    let Some(text) = text else { return 0 };
     let character = font::ROW.width;
     let left = right - font::ROW.text_width(&text);
     // A little wider than the arrow itself, which is one character.
@@ -1353,7 +1518,9 @@ fn change(sdl: &Sdl, game: &Game, row: Row, step: i32, settings: &mut Settings, 
         Row::Scale => (settings.aspect, settings.height) = aspect::next_choice(settings.aspect, aspect::display(), settings.height, step),
         Row::Msaa if !card_draws(game, settings) => {}
         Row::Msaa => settings.msaa = msaa_after(settings.msaa, step),
+        Row::MidiMusic => settings.midi_music = settings.midi_music.after(step),
         Row::Display => settings.fullscreen = !settings.fullscreen,
+        Row::Scaling => settings.actual_size = !settings.actual_size,
         Row::Vsync => settings.vsync = !settings.vsync,
         Row::Renderer => {
             // Past any the folder can't run, such as Glide on the German disc.
@@ -1394,6 +1561,11 @@ const HOTKEY_WAITING: &str = "Press a key or button";
 const HOTKEY_WAITING_HINT: [&str; 2] = ["Press a key or button", "Esc/B: cancel"];
 const HOTKEY_HINT: [&str; 2] = ["Enter/A: change   Del/X: none", "LB/RB or Q/E: tab, Esc/B: back"];
 
+/// The Controls tab's texts, as short.
+const JOYSTICK_WAITING: &str = "Waiting...";
+const JOYSTICK_CANCEL_HINT: &str = "Esc, or wait 5 seconds: cancel";
+const JOYSTICK_HINT: &str = "Enter: set   Left/Right: turn round   Del: none";
+
 /// What a key or button does on the Hotkeys tab while a hotkey waits for its new key: the
 /// next key or button becomes the hotkey's, and Escape or B cancels. Returns the new text for
 /// the log, if one was set.
@@ -1427,8 +1599,11 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
     let mut tab = Tab::Main;
     let mut all = rows(game, tab, &settings.folder);
     let start_row = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
-    // Whether the chosen hotkey waits for its key.
+    // Whether the chosen hotkey waits for its key, or a joystick's row for its control.
     let mut waiting = false;
+    let mut sticks = joystick::Shown::open();
+    // The first row in sight on the Controls tab.
+    let mut first: usize = 0;
     let mut status = folder_status(game, &settings.folder);
     note(&status.0);
     let mut warning = folder_warning(game, &settings.folder);
@@ -1443,7 +1618,32 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
         let mut show_problem = false;
         while unsafe { (sdl.poll)(&mut event) } {
             unsafe { (sdl.convert)(sdl.renderer, &mut event) };
-            let kind = event.u32_at(0);
+            let mut kind = event.u32_at(0);
+            // The row that waits takes the control moved, of the device shown.
+            if let (true, Row::Joystick(index)) = (waiting, all[selected]) {
+                if let Some(input) = sticks.answer(index, &event.0) {
+                    note(&format!("controls: {} set to {}", joystick::FUNCTIONS[index].name, input.saved()));
+                    waiting = false;
+                    continue;
+                }
+            } else {
+                sticks.follow(&event.0);
+            }
+            let is_joystick = sticks.owns_joystick(event.u32_at(16));
+            if joystick::is_event(kind) {
+                // A joystick moves through the launcher as a controller does.
+                let button = joystick::as_gamepad_button(&event.0).filter(|_| is_joystick);
+                if waiting && all[selected] == Row::Calibrate && button == Some(BUTTON_SOUTH) {
+                    sticks.all_moved();
+                }
+                let Some(button) = button.filter(|_| !waiting) else { continue };
+                kind = EVENT_GAMEPAD_BUTTON_DOWN;
+                event.0[20] = button;
+            }
+            // A flight stick that SDL takes for a gamepad is one of the joysticks.
+            if kind == EVENT_GAMEPAD_ADDED && is_joystick {
+                continue;
+            }
             // A hotkey waits for its key: every key and button is the answer, the ones that
             // change tabs and rows too, and only Escape and B cancel.
             if waiting {
@@ -1460,6 +1660,23 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                         waiting = false;
                     }
                 }
+                if all[selected] == Row::Calibrate {
+                    match (kind, event.u32_at(28), event.0[20]) {
+                        (EVENT_KEY_DOWN, KEY_RETURN | KEY_SPACE, _) | (EVENT_GAMEPAD_BUTTON_DOWN, _, BUTTON_SOUTH) | (EVENT_MOUSE_BUTTON_DOWN, ..) => sticks.all_moved(),
+                        _ => {}
+                    }
+                }
+                // Any button may be a control's answer, so only Escape gives up.
+                if matches!(all[selected], Row::Joystick(_) | Row::Calibrate) && kind == EVENT_KEY_DOWN && event.u32_at(28) == KEY_ESCAPE {
+                    waiting = false;
+                    sticks.give_up();
+                }
+                continue;
+            }
+            // The wheel moves the Controls tab's list.
+            if kind == EVENT_MOUSE_WHEEL && tab == Tab::Controls {
+                let last = (all.len() - FOOTER_ROWS).saturating_sub(SCROLL_ROWS);
+                first = if event.f32_at(28) > 0.0 { first.saturating_sub(1) } else { (first + 1).min(last) };
                 continue;
             }
             // Delete, Backspace or X turns the chosen hotkey off: no key triggers it.
@@ -1473,6 +1690,14 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                     hotkeys::set(hotkey, hotkeys::NONE);
                     note(&format!("hotkey {} turned off", hotkeys::HOTKEYS[hotkey].name));
                 }
+                if all[selected] == Row::Calibrate {
+                    sticks.forget_measured();
+                    note("controls: joystick calibration undone");
+                }
+                if let Row::Joystick(index) = all[selected] {
+                    sticks.clear(index);
+                    note(&format!("controls: {} turned off", joystick::FUNCTIONS[index].name));
+                }
                 continue;
             }
             // LB and RB, Q and E, Page Up and Page Down, Ctrl+Tab, or a click on a tab.
@@ -1481,12 +1706,13 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 EVENT_GAMEPAD_BUTTON_DOWN => tabs::button_step(event.0[20]),
                 _ => None,
             };
-            let clicked = if kind == EVENT_MOUSE_BUTTON_DOWN { tabs::at(&tabs, BAR_TOP, event.f32_at(28), event.f32_at(32)).map(|index| tabs[index]) } else { None };
+            let clicked = if kind == EVENT_MOUSE_BUTTON_DOWN { tabs::at_of(&tab::labels(&tabs), BAR_TOP, event.f32_at(28), event.f32_at(32)).map(|index| tabs[index]) } else { None };
             if let Some(next) = clicked.or_else(|| tab_step.map(|step| tabs::stepped(&tabs, tab, step))) {
                 if next != tab {
                     tab = next;
                     all = rows(game, tab, &settings.folder);
                     selected = 0;
+                    first = 0;
                     note(&format!("tab {}", tab.label()));
                 }
                 continue;
@@ -1523,13 +1749,13 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 kind @ (EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN) => {
                     let (x, y) = (event.f32_at(28), event.f32_at(32));
                     let hit = (0..all.len()).find(|index| {
-                        let [left, top, width, height] = row_area(&all, *index, tab);
+                        let [left, top, width, height] = row_area(&all, *index, tab, first);
                         (left..left + width).contains(&x) && (top..top + height).contains(&y)
                     });
                     match hit {
                         Some(index) => {
                             selected = index;
-                            (kind == EVENT_MOUSE_BUTTON_DOWN).then(|| (None, click_step(game, all[index], &settings, x), false))
+                            (kind == EVENT_MOUSE_BUTTON_DOWN).then(|| (None, click_step(game, all[index], &settings, x, &sticks), false))
                         }
                         None => None,
                     }
@@ -1555,6 +1781,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             }
             if let Some(movement) = movement {
                 selected = (selected as i32 + movement).rem_euclid(all.len() as i32) as usize;
+                first = scrolled(first, selected, all.len() - FOOTER_ROWS);
                 continue;
             }
             let row = all[selected];
@@ -1568,6 +1795,29 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             // A hotkey's row waits for its new key.
             if step == 0 && matches!(row, Row::Hotkey(_)) {
                 waiting = true;
+                continue;
+            }
+            if row == Row::Device {
+                sticks.switch();
+                continue;
+            }
+            if row == Row::Calibrate {
+                if step == 0 {
+                    waiting = sticks.calibrate();
+                }
+                continue;
+            }
+            if row == Row::JoystickReset && step == 0 {
+                sticks.reset();
+                note(&format!("{} controls reset", sticks.which.label()));
+                continue;
+            }
+            if let Row::Joystick(index) = row {
+                if step == 0 {
+                    waiting = sticks.wait_for(index);
+                } else if sticks.reverse(index) {
+                    note(&format!("controls: {} turned round", joystick::FUNCTIONS[index].name));
+                }
                 continue;
             }
             // Start with files that can't be used says why.
@@ -1626,6 +1876,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             // The folder's rows and what was found are on the main tab.
             tab = Tab::Main;
             waiting = false;
+            sticks.give_up();
             all = rows(game, tab, &settings.folder);
             selected = if status.1 { all.iter().position(|row| *row == Row::Start).unwrap_or(0) } else { 0 };
         }
@@ -1657,7 +1908,14 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
         if let Some(done) = result {
             break done;
         }
-        draw(&sdl, game, &settings, &status, &warning, selected, tab, &tabs, waiting);
+        // A control's wait ends by itself.
+        if waiting && matches!(all[selected], Row::Joystick(_)) {
+            waiting = sticks.waiting();
+        }
+        if waiting && all[selected] == Row::Calibrate {
+            waiting = sticks.measuring();
+        }
+        draw(&sdl, game, &settings, &status, &warning, selected, tab, &tabs, waiting, &sticks, first);
         unsafe { (sdl.delay)(FRAME_MILLISECONDS) };
     };
     note(if finished { "closing to start the game" } else { "closing, the player quit" });
@@ -1688,7 +1946,7 @@ mod tests {
 
     #[test]
     fn the_title_plate_is_as_wide_as_the_rows_and_clears_the_frame_and_tabs() {
-        let row = row_area(&[Row::Folder], 0, Tab::Main);
+        let row = row_area(&[Row::Folder], 0, Tab::Main, 0);
         assert_eq!((PLATE[0], PLATE[2]), (row[0], row[2]));
         // Clear of the steel frame above, and the tab bar 4 pixels below.
         assert!(PLATE[1] > FRAME);
@@ -1699,6 +1957,14 @@ mod tests {
         let line = "EXTREME ASSAULT - RUST - 0.62-beta";
         let left = (WIDTH - line.len() as f32 * CHARACTER) / 2.0;
         assert!(left >= PLATE[0] + CHEVRON_INSET + 6.0 + 2.0);
+    }
+
+    #[test]
+    fn picture_header_has_no_version() {
+        assert_eq!(header_rest("0.70-beta", false), " - RUST - 0.70-beta");
+        assert_eq!(header_rest("0.70-beta", true), " - RUST");
+        // Whatever the version, the picture's header is the same, so a release doesn't change it.
+        assert_eq!(header_rest("0.60-beta", true), header_rest("0.70-beta", true));
     }
 
     #[test]
@@ -1751,13 +2017,25 @@ mod tests {
     fn graphics_has_the_renderer_and_vsync() {
         let game = game_with(&[]);
         let graphics = rows(&game, Tab::Graphics, "/nowhere");
-        assert_eq!(graphics, [Row::Scale, Row::Msaa, Row::Display, Row::Renderer, Row::Vsync, Row::Start, Row::Quit]);
+        assert_eq!(graphics, [Row::Scale, Row::Msaa, Row::Display, Row::Scaling, Row::Renderer, Row::Vsync, Row::Start, Row::Quit]);
         // None of them is on the main tab, which has the game's folder, the disc and the rest.
         let main = rows(&game, Tab::Main, "/nowhere");
-        for row in [Row::Scale, Row::Msaa, Row::Display, Row::Renderer, Row::Vsync] {
+        for row in [Row::Scale, Row::Msaa, Row::Display, Row::Scaling, Row::Renderer, Row::Vsync] {
             assert!(!main.contains(&row));
         }
         assert_eq!(&main[..2], [Row::Folder, Row::File]);
+    }
+
+    #[test]
+    fn scaling_starts_at_fit_and_the_row_toggles_it() {
+        let game = game_with(&[]);
+        let mut settings = loader::settings_from_arguments(&game, &[]);
+        assert_eq!(label_of(&game, Row::Scaling), "Scaling");
+        assert_eq!(value_text(&game, Row::Scaling, &settings).as_deref(), Some("< Fit to screen >"));
+        settings.actual_size = true;
+        assert_eq!(value_text(&game, Row::Scaling, &settings).as_deref(), Some("< Actual size >"));
+        let given = loader::settings_from_arguments(&game, &["--scaling=1:1".to_string()]);
+        assert!(given.actual_size);
     }
 
     /// Off unless asked for; the row steps Off, 2x, 4x, 8x both ways, and is greyed out (with
@@ -1786,14 +2064,24 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_without_rows_is_not_shown() {
-        // No switches, mods or sound rows: no Sound tab; Advanced always has *Skip launcher*.
-        let game = game_with(&[]);
-        let shown = tabs(&game);
-        assert_eq!(shown, [Tab::Main, Tab::Graphics, Tab::Hotkeys, Tab::Advanced]);
-        assert!(!shown.contains(&Tab::Sound));
+    fn every_tab_is_shown_without_switches_or_mods() {
+        // Sound has *MIDI music*, and Advanced *Skip launcher*.
+        assert_eq!(tabs(&game_with(&[])), [Tab::Main, Tab::Graphics, Tab::Sound, Tab::Controls, Tab::Hotkeys, Tab::Advanced]);
+    }
+
+    #[test]
+    fn the_midi_music_row_starts_at_the_soundfont_and_goes_through_the_cards() {
         let game = game_with(&[("loud", 0, "sound: Loud")]);
-        assert!(tabs(&game).contains(&Tab::Sound));
+        assert_eq!(rows(&game, Tab::Sound, "/nowhere"), [Row::MidiMusic, Row::Switch(0), Row::Start, Row::Quit]);
+        let mut settings = loader::settings_from_arguments(&game, &[]);
+        let mut shown = Vec::new();
+        for _ in fm_music::MidiMusic::ALL {
+            shown.push(value_text(&game, Row::MidiMusic, &settings).unwrap());
+            settings.midi_music = settings.midi_music.after(1);
+        }
+        assert_eq!(shown, ["< Soundfont >", "< FM (OPL3) >", "< FM (AdLib) >"]);
+        let given = loader::settings_from_arguments(&game, &["--midi-music=opl3".to_string()]);
+        assert_eq!(given.midi_music, fm_music::MidiMusic::Opl3);
     }
 
     #[test]
@@ -1812,18 +2100,19 @@ mod tests {
         // for the aspect ratio and anti-aliasing rows, 2026-12-12 and 2026-12-13; the aspect
         // ratio row went into *3D resolution* on 2026-12-14).
         let game = game_with(&[("a", 0, "advanced: A"), ("b", 0, "advanced: B"), ("c", 0, "advanced: C")]);
-        assert_eq!(rows(&game, Tab::Graphics, "/nowhere").len(), 7);
+        assert_eq!(rows(&game, Tab::Graphics, "/nowhere").len(), 8);
         for tab in tabs(&game) {
             let all = rows(&game, tab, "/nowhere");
             assert_eq!(&all[all.len() - 2..], [Row::Start, Row::Quit], "{tab:?}");
-            let [_, start_top, start_width, _] = row_area(&all, all.len() - 2, tab);
-            let [quit_left, quit_top, quit_width, _] = row_area(&all, all.len() - 1, tab);
+            let [_, start_top, start_width, _] = row_area(&all, all.len() - 2, tab, 0);
+            let [quit_left, quit_top, quit_width, _] = row_area(&all, all.len() - 1, tab, 0);
             assert_eq!(start_top, quit_top);
             assert!(MARGIN + start_width <= quit_left && quit_left + quit_width <= WIDTH - MARGIN, "{tab:?}");
             // The rows above them keep clear of each other and of the footer.
             let mut bottom = if tab == Tab::Main { INFO_TOP + INFO_HEIGHT } else { BAR_TOP + tabs::BAR_HEIGHT };
-            for index in 0..all.len() - 2 {
-                let [_, top, _, height] = row_area(&all, index, tab);
+            let in_sight = if tab == Tab::Controls { SCROLL_ROWS } else { all.len() - 2 };
+            for index in 0..in_sight {
+                let [_, top, _, height] = row_area(&all, index, tab, 0);
                 assert!(top >= bottom && height >= font::NORMAL.height, "{tab:?} row {index}");
                 bottom = top + height;
             }
@@ -1841,6 +2130,63 @@ mod tests {
         for index in 0..hotkeys::HOTKEYS.len() {
             assert!(label_of(&game, Row::Hotkey(index)).len() + 1 + HOTKEY_WAITING.len() <= LONGEST_TEXT);
         }
+    }
+
+    #[test]
+    fn the_controls_tab_scrolls_through_every_function() {
+        let game = game_with(&[]);
+        let all = rows(&game, Tab::Controls, "/nowhere");
+        let count = all.len() - FOOTER_ROWS;
+        assert_eq!(count, joystick::FUNCTIONS.len() + 3);
+        // In sight without scrolling.
+        assert_eq!(all[..3], [Row::Device, Row::JoystickReset, Row::Calibrate]);
+        assert_eq!(all[count - 1], Row::Joystick(joystick::FUNCTIONS.len() - 1));
+        // Down through all of them and up again: the chosen row is always in sight, the list
+        // moves a row at a time, and no more rows show than fit.
+        let mut first = 0;
+        for selected in (0..count).chain((0..count).rev()) {
+            let before = first;
+            first = scrolled(first, selected, count);
+            assert!(first.abs_diff(before) <= 1);
+            assert!(row_area(&all, selected, Tab::Controls, first)[2] > 0.0, "row {selected} from {first}");
+            assert_eq!((0..count).filter(|index| row_area(&all, *index, Tab::Controls, first)[2] > 0.0).count(), SCROLL_ROWS);
+        }
+        // Start and Quit leave the list where it is; from Start up is the last row.
+        assert_eq!(scrolled(3, count, count), 3);
+        assert_eq!(scrolled(0, count - 1, count), count - SCROLL_ROWS);
+        let [_, top, _, height] = row_area(&all, SCROLL_ROWS - 1, Tab::Controls, 0);
+        assert!(top + height <= ROWS_BOTTOM);
+    }
+
+    #[test]
+    fn joystick_texts_fit_the_screen() {
+        use recomp_input::bindings::Takes;
+        let row = ((WIDTH - 2.0 * MARGIN - 8.0) / font::ROW.width) as usize;
+        for function in joystick::FUNCTIONS {
+            let longest = if function.takes == Takes::Axis { "< throttle (axis 4) + >" } else { "D-pad right" };
+            for text in [longest, JOYSTICK_WAITING] {
+                assert!(function.label.len() + 1 + text.len() <= row, "{} {text}", function.label);
+            }
+            assert!(font::SMALL.text_width(function.prompt) <= WIDTH - 2.0 * MARGIN, "{}", function.prompt);
+        }
+        assert!("Calibrate joystick".len() + 1 + "No joystick".len() <= row);
+        for line in joystick::CALIBRATE_HINTS.iter().flatten() {
+            assert!(font::SMALL.text_width(line) <= WIDTH - 2.0 * MARGIN, "{line:?}");
+        }
+        let (none, pad) = (joystick::Shown::default().device_text(None), joystick::Shown::example().device_text(None));
+        for line in [JOYSTICK_CANCEL_HINT, JOYSTICK_HINT, joystick::NOT_CONNECTED, none.as_str(), pad.as_str()] {
+            assert!(font::SMALL.text_width(line) <= WIDTH - 2.0 * MARGIN, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn controls_changed_in_the_game_replace_the_saved_ones() {
+        let before = "folder=/games/xa\ncontroller.fire=gamepad: button 2\nvsync=1\njoystick.turn=none\n";
+        let after = with_controls(before, "joystick.fire=none\n");
+        assert_eq!(after, "folder=/games/xa\nvsync=1\njoystick.fire=none\n");
+        // Back at the defaults no line is left, and a file cut off in its last line stays whole.
+        assert_eq!(with_controls("vsync=1\njoystick.fire=none", ""), "vsync=1\n");
+        assert_eq!(with_controls("vsync=1", "joystick.fire=none\n"), "vsync=1\njoystick.fire=none\n");
     }
 
     #[test]
@@ -1915,5 +2261,47 @@ mod tests {
         assert_eq!(window_scale(Some((640, 400))), 1);
         assert_eq!(window_scale(None), FALLBACK_WINDOW_SCALE);
         assert_eq!(window_scale(Some((0, 0))), FALLBACK_WINDOW_SCALE);
+    }
+
+    fn fingerprint_of(game: &Game, settings: &Settings, tab: Tab) -> String {
+        fingerprint(game, settings, &(String::from("Found: test"), true), &None, tab, &tabs(game), 0, false, &joystick::Shown::default())
+    }
+
+    #[test]
+    fn the_fingerprint_lists_every_row_of_every_tab_and_no_version() {
+        let game = Game { version: "9.87-beta", ..game_with(&[("loud", 0, "sound: Loud"), ("low", 0, "graphics: Low"), ("quiet", 0, "advanced: Quiet")]) };
+        let settings = loader::settings_from_arguments(&game, &[]);
+        for tab in tabs(&game) {
+            let text = fingerprint_of(&game, &settings, tab);
+            let all = rows(&game, tab, &settings.folder);
+            let listed: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("row: ")).collect();
+            assert_eq!(listed.len(), all.len(), "{tab:?}");
+            for (line, row) in listed.iter().zip(&all) {
+                assert!(line.starts_with(label_of(&game, *row)), "{tab:?} {line}");
+            }
+            assert!(text.starts_with(&format!("tab: {}\n", tab.label())), "{tab:?}");
+            assert_eq!(text.lines().filter(|line| line.starts_with("footer: ")).count(), 2, "{tab:?}");
+            assert!(!text.contains("9.87"), "{tab:?} has the version");
+        }
+        // The main tab also has what decides the look: the tabs, the status and the colours.
+        let main = fingerprint_of(&game, &settings, Tab::Main);
+        assert!(main.contains("tabs: Main, ") && main.contains("status: Found: test\n") && main.contains("theme: ") && main.contains("title: TEST\n"));
+    }
+
+    #[test]
+    fn the_fingerprint_changes_with_a_value_or_the_hint() {
+        let game = game_with(&[]);
+        let mut settings = loader::settings_from_arguments(&game, &[]);
+        let before = fingerprint_of(&game, &settings, Tab::Graphics);
+        assert!(before.contains("row: VSync | < Off >\n"));
+        settings.vsync = true;
+        let after = fingerprint_of(&game, &settings, Tab::Graphics);
+        assert!(after.contains("row: VSync | < On >\n"));
+        assert_ne!(before, after);
+        // The row with a hotkey's key waiting differs from the one that doesn't.
+        let status = (String::new(), true);
+        let waiting = fingerprint(&game, &settings, &status, &None, Tab::Hotkeys, &tabs(&game), 0, true, &joystick::Shown::default());
+        let idle = fingerprint(&game, &settings, &status, &None, Tab::Hotkeys, &tabs(&game), 0, false, &joystick::Shown::default());
+        assert!(waiting.contains(HOTKEY_WAITING) && !idle.contains(HOTKEY_WAITING));
     }
 }

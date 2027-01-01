@@ -8,10 +8,12 @@
 //! what a function returns for it to log. `platform` only names SDL's library
 //! files, for the runtime to open.
 
+pub mod file_dates;
 pub mod folder_names;
 pub mod font;
 mod font_data;
 pub mod platform;
+pub mod scaling;
 pub mod screen;
 pub mod settings;
 pub mod sound;

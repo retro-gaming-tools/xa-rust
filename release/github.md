@@ -2,32 +2,28 @@ Extreme Assault Recompiled: Extreme Assault (Blue Byte, 1997) as a native Window
 
 **You need your own copy of Extreme Assault**: the English CD (E 1.1.0), the German CD (R 1.0.1), a copy patched to 1.23, or a repacked version of it. No game data is included.
 
-## Changes in 0.7-beta
+## Changes in 0.8-beta
 
-- **Widescreen** for the 3Dfx (Glide) version: at 16:10, 16:9 or 21:9 it shows more of the world at the sides, nothing stretched. The cockpit, HUD, menus and briefings stay 4:3 in the middle; the HUD isn't adjusted to widescreen yet. Aiming and the target markers stay where they belong.
-- **One *3D resolution* row**: the first choice, and the default, is your display's own size and shape (a Steam Deck starts at 1280 x 800), then every standard size of 4:3, 16:10, 16:9 and 21:9 (2560 x 1080, 3440 x 1440, 5120 x 2160). A display wider than 21:9, such as 32:9, gets bars at the sides instead of a fisheye view. `--aspect=` and `--height=` pick a size on the command line.
-- Menus and briefings fill the display's height at any size, with black at the sides.
-- **Anti-aliasing** (MSAA 2x, 4x or 8x) smooths the edges of the Glide renderer's 3D on the graphics card: a row on the launcher's *Graphics* tab, **F6** while you play, or `--msaa=` on the command line. Off by default.
-- **The launcher has tabs**: *Main*, *Graphics*, *Hotkeys* and *Advanced*, changed with LB and RB, Q and E, Page Up and Page Down, Ctrl+Tab or a click. *Start game* and *Quit* stay at the bottom of every tab. The text uses retro bitmap fonts with accents, and the title sits on a plate.
-- *Skip launcher next time* and the original's three start-up options are on the *Advanced* tab.
-- **VSync is off by default**, with a row on the *Graphics* tab beside F7. A choice saved by an earlier version is kept.
-- *Quit* in the launcher keeps the settings too, as *Start game* does.
-- The new frame counter (F10): a card with the frames per second, the average frame time and a graph of the last 60 frames.
-- In the German game, resetting the controls in Adjust Controls shows the message about the controller again, and the next start brings the controller's layout back.
-- The message after resetting the controls shows its pointer at once, and the mouse and the controller's sticks move it.
-- Thin dark lines that flickered across the HUD at 1080 lines are gone.
-- A copy whose programs hold the same code as a supported version, but differ elsewhere, starts with a warning that it's untested, instead of being refused.
-- A translation error is fixed: 58 block copies in each program copied only a few bytes.
-- A crash is written to `extreme-assault-rust.log` with its details, a memory request too large is refused cleanly, and a full disk is reported.
-- A repacked game no longer starts from a copy of its installed game without the CD ("NO EXTREME ASSAULT CD found").
+- **Joystick support**: flight sticks, throttles, pedals and the hat fly the game, beside a controller if you like. The stick flies forward and back; a throttle climbs and sinks, or the hat without one. *Strafe left* and *Strafe right* put strafing on the hat or on two buttons, on a controller too.
+- **Calibrate joystick**, a row on the launcher's *Controls* tab: for a joystick that doesn't reach full speed, drifts or jerks. Move each axis to both ends, let go, done. It works with any joystick and is kept for each model.
+- The twist of a joystick doesn't work reliably with every model; the README's *Known limits* says how to switch it off.
+- **Change what the controller and the joystick do**: a list of all functions, on the launcher's new *Controls* tab and in the running game with the **Home** key. Choose a function and press the button or move the stick for it; it counts at once and is kept. It also counts if you changed the controls in the game's own *Adjust Controls* before: with a controller or joystick connected, each start uses the port's list. Your own keys come back when you start without one.
+- **MIDI music on an FM card**: the launcher's new *Sound* tab plays the game's MIDI music on an emulated OPL3 or AdLib card with the game's own instruments, instead of the soundfont (still the default). Set *Music* to MIDI in the game's *Sound Setup* to hear it. On the command line, `--midi-music=opl3` or `adlib`.
+- **Scaling**: a new row on the launcher's *Graphics* tab: *Fit to screen* (as before) or *Actual size*, which shows a picture smaller than your screen unscaled, with black around it.
+- **Flying works without a controller from the first start**: a fresh copy gets the original's keys (arrows, A and Z, Ctrl) when no controller is connected. Before, it was set to the controller only, and keys had to be assigned first. Keys you set yourself are kept. It also works in a copy you played with a controller before.
+- Software renderer: *Resolution Setup* keeps every low-resolution method you choose for the next start (four were forgotten), and the three that don't work (two with purple pictures, and the MMX one, which stopped the game) are greyed out.
+- Picking a folder beside a repacked game's parts, such as one with videos, no longer starts that game.
+- On a computer without a usable graphics card, a piece of the sky could be missing at 21:9 and the HUD's top panels turned white there.
+- Anti-aliasing is on **F3** and VSync on **F9** now, since F6 and F7 are the game's own keys. Keys you chose yourself on the *Hotkeys* tab are kept.
+- The program has a new icon, with the letters **EA**.
 
 The full history is in `CHANGELOG.md`.
 
 ## Downloads
 
-- `extreme-assault-rust-0.7-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
-- `extreme-assault-rust-0.7-beta-linux-x64.AppImage`: make it executable and start it.
-- `extreme-assault-rust-0.7-beta-SHA256SUMS.txt`: checksums of both.
+- `extreme-assault-rust-0.8-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
+- `extreme-assault-rust-0.8-beta-linux-x64.AppImage`: make it executable and start it.
+- `extreme-assault-rust-0.8-beta-SHA256SUMS.txt`: checksums of both.
 
 In the launcher, pick your disc image or game folder, or drop it onto the window.
 
@@ -36,6 +32,8 @@ In the launcher, pick your disc image or game folder, or drop it onto the window
 - The 3Dfx Glide renderer, drawn by the port on the GPU (OpenGL 3.3, with the CPU standing in where there's none), at higher resolutions than the original, with no 3Dfx card or Glide wrapper. The original software renderer is still available.
 - Widescreen (16:10, 16:9 and 21:9) and anti-aliasing for the Glide renderer.
 - The original start-up options in the launcher.
+- Controller, joystick, keyboard and mouse, with the controller's and the joystick's functions to change in the launcher and in the game.
+- CD music, and MIDI music through a soundfont or an emulated FM card.
 
 ## Status
 

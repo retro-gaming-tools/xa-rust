@@ -3,6 +3,7 @@
 use super::table;
 use crate::cpu::{Cpu, GuestFn};
 use crate::host::{FileData, OpenFile, Search};
+use recomp_host::file_dates::{self, Dates, Found};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -172,13 +173,24 @@ pub(crate) fn write_file(cpu: &mut Cpu, handle: u32, at: u32, size: u32) -> (u32
     (total as u32, failure)
 }
 
+/// GetFileInformationByHandle: an open file's BY_HANDLE_FILE_INFORMATION.
+fn file_information(cpu: &mut Cpu, handle: u32, at: u32) -> u32 {
+    let (size, dates) = cpu.host.files.get(&handle).map_or_else(|| (0, Dates::now()), |open| (open.file.len(), Dates::at(&open.path)));
+    write_bytes(cpu, at, &file_dates::open_file_record(size, &dates));
+    1
+}
+
+fn write_bytes(cpu: &mut Cpu, at: u32, bytes: &[u8]) {
+    for (place, &byte) in bytes.iter().enumerate() {
+        cpu.w8(at + place as u32, byte);
+    }
+}
+
 /// Fills a WIN32_FIND_DATAA.
-fn write_find_data(cpu: &mut Cpu, at: u32, name: &str, directory: bool, size: u64) {
-    const FIND_DATA_SIZE: u32 = 320;
-    cpu.fill(at, FIND_DATA_SIZE, 0);
-    cpu.w32(at, if directory { 0x10 } else { 0x20 });
-    cpu.w32(at + 32, size as u32);
-    cpu.write_string(at + 44, name);
+fn write_find_data(cpu: &mut Cpu, at: u32, found: &Found) {
+    cpu.fill(at, Found::WINDOWS_SIZE, 0);
+    write_bytes(cpu, at, &found.windows_record());
+    cpu.write_string(at + Found::WINDOWS_NAME as u32, &found.name);
 }
 
 fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
@@ -196,23 +208,20 @@ fn find_first(cpu: &mut Cpu, pattern: String, data: u32) -> u32 {
     let (folder, mask) = text.rsplit_once('/').unwrap_or((".", &text));
     let directory = host_path(cpu, folder);
     let mask = if mask == "*.*" { "*" } else { mask };
-    let mut entries: Vec<(String, bool, u64)> = std::fs::read_dir(directory)
+    let mut entries: Vec<Found> = std::fs::read_dir(directory)
         .map(|list| {
             list.flatten()
                 .filter(|e| wildcard(mask.as_bytes(), e.file_name().to_string_lossy().as_bytes()))
-                .map(|e| {
-                    let meta = e.metadata().ok();
-                    (e.file_name().to_string_lossy().to_string(), meta.as_ref().is_some_and(|m| m.is_dir()), meta.map_or(0, |m| m.len()))
-                })
+                .filter_map(|e| Some(Found::new(e.file_name().to_string_lossy().to_string(), &e.metadata().ok()?)))
                 .collect()
         })
         .unwrap_or_default();
     entries.sort();
-    let Some((name, is_directory, size)) = entries.first().cloned() else {
+    let Some(found) = entries.first().cloned() else {
         cpu.host.last_error = ERROR_FILE_NOT_FOUND;
         return INVALID;
     };
-    write_find_data(cpu, data, &name, is_directory, size);
+    write_find_data(cpu, data, &found);
     let handle = cpu.host.handle();
     cpu.host.searches.insert(handle, Search { entries, position: 1 });
     handle
@@ -224,8 +233,8 @@ fn find_next(cpu: &mut Cpu, handle: u32, data: u32) -> u32 {
         search.entries.get(search.position - 1).cloned()
     });
     match next {
-        Some((name, directory, size)) => {
-            write_find_data(cpu, data, &name, directory, size);
+        Some(found) => {
+            write_find_data(cpu, data, &found);
             1
         }
         None => {
@@ -654,12 +663,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
         }
         "GetFileInformationByHandle" 2 |cpu| {
             let (handle, at) = (cpu.arg(0), cpu.arg(1));
-            let size = cpu.host.files.get(&handle).map_or(0, |open| open.file.len());
-            cpu.fill(at, 52, 0);
-            cpu.w32(at, 0x20);
-            cpu.w32(at + 32, (size >> 32) as u32);
-            cpu.w32(at + 36, size as u32);
-            1
+            file_information(cpu, handle, at)
         }
         "FlushFileBuffers" 1 |_cpu| { 1 }
         "SetEndOfFile" 1 |cpu| {
@@ -847,5 +851,49 @@ mod tests {
         let step = *cpu.host.file_trail.back().unwrap();
         assert_eq!((step.seek, step.position, step.asked, step.came), (false, 4, 100, 6));
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod file_date_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Two saves whose names and ages disagree: the second is the newer.
+    fn saves(folder: &Path) -> [(&'static str, SystemTime); 2] {
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder.join("SAVE")).unwrap();
+        [("SG.1", 1_010_000_000), ("SG.2", 1_797_768_000)].map(|(name, seconds)| {
+            let written = UNIX_EPOCH + Duration::from_secs(seconds);
+            std::fs::File::create(folder.join("SAVE").join(name)).unwrap().set_modified(written).unwrap();
+            (name, written)
+        })
+    }
+
+    /// Until 2026-12-22 every file had a date of 0 here, so a game's list of saves had no
+    /// order but the names' (Discworld Noir), or a save counted as none (Drakan).
+    #[test]
+    fn a_search_and_an_open_file_report_when_a_file_was_written() {
+        // The last write time in WIN32_FIND_DATAA and in BY_HANDLE_FILE_INFORMATION, and
+        // the name in the first.
+        const WRITTEN: u32 = 20;
+        const NAME: u32 = 44;
+        const DATA: u32 = 0x1000;
+        let folder = std::env::temp_dir().join(format!("recomp-file-dates-{}", std::process::id()));
+        let saves = saves(&folder);
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        let handle = find_first(&mut cpu, "SAVE\\SG.*".to_string(), DATA);
+        assert_ne!(handle, INVALID);
+        for (index, (name, written)) in saves.into_iter().enumerate() {
+            assert_eq!((cpu.string(DATA + NAME), cpu.r64(DATA + WRITTEN)), (name.to_string(), file_dates::windows(written)));
+            assert_eq!(find_next(&mut cpu, handle, DATA), u32::from(index == 0));
+        }
+        let path = folder.join("SAVE").join("SG.1");
+        let open = cpu.host.handle();
+        cpu.host.files.insert(open, OpenFile { file: FileData::Disk(std::fs::File::open(&path).unwrap()), path });
+        assert_eq!(file_information(&mut cpu, open, DATA), 1);
+        assert_eq!(cpu.r64(DATA + WRITTEN), file_dates::windows(saves[0].1));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

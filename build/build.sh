@@ -39,6 +39,10 @@ if [[ -d /opt/openal-windows ]]; then
     mkdir "$stage/$program/OpenAL-Soft-licences"
     cp /opt/openal-windows/share/licenses/openal-soft/* "$stage/$program/OpenAL-Soft-licences/"
 fi
+# Licences of code this port alone uses, such as FSR1-LICENSE.txt.
+if [[ -d release/licences ]]; then
+    cp release/licences/* "$stage/$program/"
+fi
 find "$stage" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 windows=$dist/$program-$version-windows-x64.zip
 rm -f "$windows"
@@ -53,6 +57,10 @@ cp /opt/sdl3/share/licenses/SDL3/LICENSE.txt "$appdir/usr/share/licenses/SDL3/"
 if [[ -d /opt/openal ]]; then
     cp -L /opt/openal/lib/libopenal.so.1 "$appdir/usr/lib/"
     cp -r /opt/openal/share/licenses/openal-soft "$appdir/usr/share/licenses/"
+fi
+if [[ -d release/licences ]]; then
+    mkdir "$appdir/usr/share/licenses/$program"
+    cp release/licences/* "$appdir/usr/share/licenses/$program/"
 fi
 cp icon.png "$appdir/$program.png"
 cp icon.png "$appdir/.DirIcon"

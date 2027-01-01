@@ -59,6 +59,12 @@ impl Default for Pc {
 }
 
 impl Pc {
+    /// Whether a key waits for the keyboard interrupt.
+    #[cfg(test)]
+    pub(crate) fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     fn period(&self) -> Duration {
         Duration::from_secs_f64(self.divisor.max(1) as f64 / PIT_HZ)
     }

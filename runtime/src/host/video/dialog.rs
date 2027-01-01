@@ -491,6 +491,8 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     }
                 }
                 EVENT_GAMEPAD_REMOVED => later.push(Event(event.0)),
+                // The game hears of a joystick once this closes.
+                kind if crate::host::joystick::is_event(kind) => later.push(Event(event.0)),
                 _ => {}
             }
         }

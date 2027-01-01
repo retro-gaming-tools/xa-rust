@@ -319,6 +319,7 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, items: &[Item]) -> Option<u32> {
                     }
                 }
                 EVENT_GAMEPAD_REMOVED => later.push(Event(event.0)),
+                kind if crate::host::joystick::is_event(kind) => later.push(Event(event.0)),
                 _ => {}
             }
             // A row that goes back is a way of saying so.

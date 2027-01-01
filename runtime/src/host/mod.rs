@@ -8,10 +8,12 @@ pub mod dialog_box;
 pub mod draw_lists;
 pub mod dos;
 pub mod dinput;
+pub mod fm_music;
 pub mod gamepad;
 mod gl;
 pub mod glide;
 pub mod hotkeys;
+pub mod joystick;
 mod glide_gl;
 mod glide_raster;
 mod kernel32;
@@ -224,7 +226,7 @@ impl std::io::Seek for FileData {
 }
 
 pub struct Search {
-    pub entries: Vec<(String, bool, u64)>,
+    pub entries: Vec<recomp_host::file_dates::Found>,
     pub position: usize,
 }
 
@@ -297,6 +299,7 @@ pub struct State {
     pub messages: VecDeque<(u32, u32, u32)>,
     pub pointer: (u32, u32),
     pub pad: gamepad::Pad,
+    pub joystick: joystick::State,
     /// The clock's last value, and how many reads in a row have returned it.
     pub clock_reads: (u32, u32),
     pub display: (u32, u32),
@@ -389,6 +392,7 @@ impl State {
             messages: VecDeque::new(),
             pointer: (320, 240),
             pad: gamepad::Pad::default(),
+            joystick: joystick::State::default(),
             clock_reads: (0, 0),
             display: (640, 480),
             draw: ddraw::Draw::default(),

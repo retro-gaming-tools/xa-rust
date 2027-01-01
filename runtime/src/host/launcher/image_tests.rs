@@ -149,10 +149,12 @@ impl Player {
             height: crate::host::aspect::DISPLAY_HEIGHT,
             aspect: crate::host::aspect::DEFAULT,
             fullscreen: false,
+            actual_size: false,
             vsync: true,
             processor: false,
             anisotropy: crate::loader::DEFAULT_ANISOTROPY,
             msaa: 1,
+            midi_music: Default::default(),
             xdg: false,
             skip_launcher: false,
             switches: Vec::new(),
@@ -416,14 +418,36 @@ fn quitting_the_launcher_keeps_the_settings() {
     assert_eq!((settings.height, settings.fullscreen), (1080, false));
     settings.height = 1440;
     settings.fullscreen = true;
+    settings.actual_size = true;
     assert!(matches!(close(&player.game, settings, false), Outcome::Quit));
     let again = player.next_launch();
-    assert_eq!((again.height, again.fullscreen), (1440, true));
+    assert_eq!((again.height, again.fullscreen, again.actual_size), (1440, true, true));
     // Start keeps them as before.
     let mut settings = again;
     settings.height = 720;
     assert!(matches!(close(&player.game, settings, true), Outcome::Start(_)));
     assert_eq!(player.next_launch().height, 720);
+}
+
+/// An FM card, once chosen, is chosen at the next start too; a settings file from before the
+/// row, or with a name nobody knows, means the soundfont.
+#[test]
+fn the_midi_music_choice_is_kept_for_next_launch() {
+    use crate::host::fm_music::MidiMusic;
+    let player = Player::new("midi-music");
+    let installed = player.root.join("installed");
+    player.folder(&installed, ENGLISH);
+    let text = format!("{SETTINGS_HEADER}folder={}\n", installed.display());
+    std::fs::write(player.beside.join(settings_file()), &text).unwrap();
+    let mut settings = player.next_launch();
+    assert_eq!(settings.midi_music, MidiMusic::Soundfont);
+    for music in [MidiMusic::Opl3, MidiMusic::AdLib] {
+        settings.midi_music = music;
+        save(&player.game, &settings);
+        assert_eq!(player.next_launch().midi_music, music);
+    }
+    std::fs::write(player.beside.join(settings_file()), format!("{text}midi_music=organ\n")).unwrap();
+    assert_eq!(player.next_launch().midi_music, MidiMusic::Soundfont);
 }
 
 /// The folder of a repacked game, as the player picks it, is the whole game: the installed
@@ -529,6 +553,25 @@ fn the_parts_of_a_repack_picked_alone_stay_what_they_are() {
     assert_eq!(Path::new(&settings.folder), installed);
     let status = player.pick(&mut settings, &package.join("CD"));
     assert_eq!(status, ("Found: English CD 1.1.0, disc image".to_string(), true));
+}
+
+/// A folder beside a repacked game's two parts isn't the game (found in Lands of Lore II,
+/// 2026-12-23, whose launcher then unpacked a game nobody had chosen), but a folder on the
+/// way to one of the parts still stands for the whole.
+#[test]
+fn a_folder_beside_a_repacks_parts_is_not_the_game() {
+    let player = Player::new("repack-beside");
+    let package = player.package("package", &[("XA_3DFX.EXE", PATCHED[0].1)], &[("XA_3DFX.EXE", ENGLISH[0].1)]);
+    let videos = package.join("Videos");
+    player.folder(&videos, &[("INTRO.MP4", "a video")]);
+    let mut settings = player.settings(Path::new(""));
+    let (status, found) = player.pick(&mut settings, &videos);
+    assert!(!found, "{status}");
+    assert_eq!(Path::new(&settings.folder), videos);
+
+    let status = player.pick(&mut settings, &package.join("HDD"));
+    assert_eq!(status, ("Found: version 1.23 (patched), repacked".to_string(), true));
+    assert_eq!(Path::new(&settings.folder), package);
 }
 
 #[test]

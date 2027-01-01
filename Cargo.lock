@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "extreme-assault-rust"
-version = "0.7.0-beta"
+version = "0.8.0-beta"
 dependencies = [
  "extreme-assault-code-xa",
  "extreme-assault-code-xa_1_1",
@@ -153,11 +153,19 @@ name = "recomp-disc"
 version = "0.1.0"
 
 [[package]]
+name = "recomp-fm"
+version = "0.1.0"
+
+[[package]]
 name = "recomp-host"
 version = "0.1.0"
 
 [[package]]
 name = "recomp-hud"
+version = "0.1.0"
+
+[[package]]
+name = "recomp-input"
 version = "0.1.0"
 
 [[package]]
@@ -171,8 +179,10 @@ dependencies = [
  "lewton",
  "libc",
  "recomp-disc",
+ "recomp-fm",
  "recomp-host",
  "recomp-hud",
+ "recomp-input",
  "recomp-msaa",
  "rustysynth",
  "sha2",

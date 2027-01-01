@@ -1,0 +1,9 @@
+[package]
+name = "recomp-fm"
+version = "0.1.0"
+edition = "2021"
+description = "FM music for a recompiled game, in one copy for every runtime: an emulated OPL3 chip, its sound at the mixer's rate, and what the Miles Sound System's AdLib and OPL3 drivers do with a song and the game's own instruments."
+
+# Standard library only, so every runtime, its own copy or the shared one, can
+# use it offline without a new crate in the build image.
+[dependencies]

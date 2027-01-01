@@ -1,0 +1,11 @@
+tab: Main
+title: EXTREME ASSAULT
+tabs: Main, Graphics, Sound, Controls, Hotkeys, Advanced
+status: Found: version 1.23 (patched), on disc
+theme: 081610,10261c,1e4632,96d2af,c8e1d2,ebf5ee,78e696,5f826e,dc1e19
+row: Choose folder... | 
+row: Choose a disc image or game file | 
+row: Start game | 
+row: Quit | 
+footer: Drop a disc image or folder here
+footer: Arrows/d-pad, Enter/A, Esc to quit

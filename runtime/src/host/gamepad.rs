@@ -29,8 +29,8 @@ const MK_RBUTTON: u32 = 2;
 const PORT_CENTRE: f32 = 500.0;
 const PORT_SPAN: f32 = 400.0;
 /// SDL's west and north buttons (X and Y on an Xbox pad).
-const BUTTON_WEST: u8 = 2;
-const BUTTON_NORTH: u8 = 3;
+pub const BUTTON_WEST: u8 = 2;
+pub const BUTTON_NORTH: u8 = 3;
 pub const AXIS_LEFT_TRIGGER: u8 = 4;
 pub const AXIS_RIGHT_TRIGGER: u8 = 5;
 const TRIGGER_PRESS: f32 = 0.5;
@@ -38,9 +38,9 @@ const TRIGGER_RELEASE: f32 = 0.3;
 pub const BUTTON_SOUTH: u8 = 0;
 pub const BUTTON_EAST: u8 = 1;
 pub const BUTTON_START: u8 = 6;
-const BUTTON_BACK: u8 = 4;
-const BUTTON_LEFT_SHOULDER: u8 = 9;
-const BUTTON_RIGHT_SHOULDER: u8 = 10;
+pub const BUTTON_BACK: u8 = 4;
+pub const BUTTON_LEFT_SHOULDER: u8 = 9;
+pub const BUTTON_RIGHT_SHOULDER: u8 = 10;
 /// Set 1 scan codes of Y and J (J is in the same place on a German keyboard).
 const SCAN_Y: usize = 0x15;
 const SCAN_J: usize = 0x24;
@@ -55,17 +55,17 @@ const SCAN_VIEW_FRONT: usize = 0x09;
 /// and F12, which ends a won mission ("PRESS F12 FOR NEXT MISSION").
 const SCAN_SPACE: usize = 0x39;
 const SCAN_T: usize = 0x14;
-const SCAN_F12: usize = 0x58;
+pub const SCAN_F12: usize = 0x58;
 /// How long Back is held before it's F12, so a tap still answers "yes".
 const BACK_HOLD_F12: f32 = 1.0;
 /// How long a tapped key stays down, a few of the game's frames.
 const TAP_MS: u64 = 60;
 /// Whether the game asks in German ("J/N"), from its `LANGUAGE=` setting.
 pub static GERMAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const BUTTON_DPAD_UP: u8 = 11;
-const BUTTON_DPAD_DOWN: u8 = 12;
-const BUTTON_DPAD_LEFT: u8 = 13;
-const BUTTON_DPAD_RIGHT: u8 = 14;
+pub const BUTTON_DPAD_UP: u8 = 11;
+pub const BUTTON_DPAD_DOWN: u8 = 12;
+pub const BUTTON_DPAD_LEFT: u8 = 13;
+pub const BUTTON_DPAD_RIGHT: u8 = 14;
 const KEY_ESCAPE: u32 = 0x1b;
 const KEY_LEFT: u32 = 0x25;
 const KEY_UP: u32 = 0x26;
@@ -96,8 +96,11 @@ pub struct Pad {
     port_buttons: u32,
     /// Reads of the game port since the program last wrote to it.
     port_reads: u32,
-    /// How far each trigger is pulled, from 0 to 1.
-    pulled: [f32; 2],
+    /// The game port's four axes, from -1 to 1: what the controller and the
+    /// joysticks give the functions on them. And the main joystick's x and y,
+    /// for the pointer (both from `joystick`).
+    pub port_axes: [f32; 4],
+    pub joystick_pointer: [f32; 2],
     /// When Back went down, while it's held, and whether that hold already
     /// sent F12.
     back_since: Option<Instant>,
@@ -113,7 +116,52 @@ pub struct Pad {
 
 impl Default for Pad {
     fn default() -> Pad {
-        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0, port_buttons: 0, port_reads: 0, pulled: [0.0; 2], back_since: None, back_sent_f12: false, tapped: None, view: None, port_polled: None }
+        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0, port_buttons: 0, port_reads: 0, port_axes: [0.0; 4], joystick_pointer: [0.0; 2], back_since: None, back_sent_f12: false, tapped: None, view: None, port_polled: None }
+    }
+}
+
+/// Whether a controller or a joystick is connected as the game starts, which settles the port's layout of the
+/// controls (`loader::settle_controls`). `--controller=on` or `off` says so instead. A scripted
+/// run counts as having one, since its steps move the controller's sticks and buttons.
+pub fn connected(arguments: &[String]) -> bool {
+    match arguments.iter().find_map(|argument| argument.strip_prefix("--controller=")) {
+        Some(word) if word.eq_ignore_ascii_case("on") => return true,
+        Some(word) if word.eq_ignore_ascii_case("off") => return false,
+        _ => {}
+    }
+    if crate::runlog::automated() {
+        return true;
+    }
+    let found = unsafe { found_by_sdl() };
+    println!("controller or joystick at the start: {}", if found { "yes" } else { "no" });
+    found
+}
+
+/// Asks SDL, for up to `LOOK_FOR` when there is none, as Windows can name them a moment late.
+unsafe fn found_by_sdl() -> bool {
+    use super::video::symbol;
+    const INIT_GAMEPAD: u32 = 0x2000;
+    const LOOK_FOR: std::time::Duration = std::time::Duration::from_millis(300);
+    let library = crate::sys::open_sdl();
+    if library.is_null() {
+        return false;
+    }
+    let init: unsafe extern "C" fn(u32) -> bool = symbol(library, "SDL_Init");
+    let update: unsafe extern "C" fn() = symbol(library, "SDL_UpdateGamepads");
+    let has_gamepad: unsafe extern "C" fn() -> bool = symbol(library, "SDL_HasGamepad");
+    if !init(INIT_GAMEPAD) {
+        return false;
+    }
+    let since = Instant::now();
+    loop {
+        update();
+        if has_gamepad() || super::joystick::any_flies(&super::joystick::open_all()) {
+            return true;
+        }
+        if since.elapsed() >= LOOK_FOR {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -136,18 +184,8 @@ pub fn game_port_read(cpu: &mut Cpu) -> u32 {
     let reads = pad.port_reads as f32;
     pad.port_reads = pad.port_reads.saturating_add(1);
     let mut value = !(pad.port_buttons << 4) & 0xf0;
-    // The game's bindings (`loader::restore_controller`): the first stick's
-    // x turns and its y flies forward and back, the second's x slides
-    // (strafes) and its y is the height. The right stick's x turns, the
-    // left stick's y flies, its x strafes (the game slides right on a low
-    // count, so it's turned round), and the right trigger climbs, the left
-    // one sinks. User, 2026-11-29: "left stick left and right is strafing.
-    // right stick left and right is used for turning left and right".
-    let slide = -pad.sticks[0][0];
-    let throttle = pad.pulled[0] - pad.pulled[1];
-    let axes = [pad.sticks[1][0], pad.sticks[0][1], slide, throttle];
-    for (bit, position) in axes.into_iter().enumerate() {
-        let count = PORT_CENTRE + position.clamp(-1.0, 1.0) * PORT_SPAN;
+    for (bit, position) in pad.port_axes.into_iter().enumerate() {
+        let count = PORT_CENTRE + position * PORT_SPAN;
         if reads < count {
             value |= 1 << bit;
         }
@@ -164,10 +202,15 @@ fn curve(value: f32) -> f32 {
 /// Records an axis, numbered as SDL does: left x and y, right x and y, then the
 /// left and right triggers.
 pub fn set_axis(cpu: &mut Cpu, axis: u8, value: f32) {
+    if axis <= 3 {
+        cpu.host.pad.sticks[(axis / 2) as usize][(axis % 2) as usize] = value;
+    }
+    if cpu.host.timers.dos {
+        // What it does in a mission is the player's choice.
+        super::joystick::controller_axis(cpu, axis, value);
+        return;
+    }
     match axis {
-        0..=3 => cpu.host.pad.sticks[(axis / 2) as usize][(axis % 2) as usize] = value,
-        // For a DOS program the triggers are the joystick's throttle.
-        AXIS_LEFT_TRIGGER | AXIS_RIGHT_TRIGGER if cpu.host.timers.dos => cpu.host.pad.pulled[(axis - AXIS_LEFT_TRIGGER) as usize] = value.clamp(0.0, 1.0),
         AXIS_LEFT_TRIGGER => set_trigger(cpu, 0, BUTTON_EAST, value),
         AXIS_RIGHT_TRIGGER => set_trigger(cpu, 1, BUTTON_SOUTH, value),
         _ => {}
@@ -176,7 +219,7 @@ pub fn set_axis(cpu: &mut Cpu, axis: u8, value: f32) {
 
 /// Whether the program polls the joystick port, which Extreme Assault does
 /// every frame in a mission and not in its menus.
-fn flying(cpu: &Cpu) -> bool {
+pub(crate) fn flying(cpu: &Cpu) -> bool {
     cpu.host.pad.port_polled.is_some_and(|polled| polled.elapsed().as_secs_f32() < 0.5)
 }
 
@@ -215,6 +258,11 @@ fn dpad_view(cpu: &mut Cpu, button: u8, down: bool) -> bool {
         tap(cpu, SCAN_VIEW_FRONT);
     }
     true
+}
+
+/// Answers "yes" to one of the game's questions: Y, or J in the German game.
+pub(crate) fn tap_yes(cpu: &mut Cpu) {
+    tap(cpu, if GERMAN.load(std::sync::atomic::Ordering::Relaxed) { SCAN_J } else { SCAN_Y });
 }
 
 /// Presses a key and lets it go a few frames later (`advance`): the game
@@ -277,7 +325,12 @@ pub fn advance(cpu: &mut Cpu) {
     let elapsed = (now - pad.last).as_secs_f32().min(LONGEST_STEP);
     pad.last = now;
     let mut whole = [0i32; 2];
-    let wanted = pointer_motion(pad.sticks, elapsed);
+    // A joystick moves it as the left stick does.
+    let mut sticks = pad.sticks;
+    for axis in 0..2 {
+        sticks[0][axis] = (sticks[0][axis] + pad.joystick_pointer[axis]).clamp(-1.0, 1.0);
+    }
+    let wanted = pointer_motion(sticks, elapsed);
     for axis in 0..2 {
         let total = pad.leftover[axis] + wanted[axis];
         whole[axis] = total.trunc() as i32;
@@ -301,8 +354,19 @@ pub fn advance(cpu: &mut Cpu) {
     cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
 }
 
-/// Handles a controller button going down or up.
+/// Handles a controller button going down or up. For a DOS program what it does
+/// in a mission is the player's choice, and elsewhere the button's own job.
 pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
+    if cpu.host.timers.dos {
+        super::joystick::controller_button(cpu, button, down);
+    } else {
+        press_button(cpu, button, down);
+    }
+}
+
+/// A button's own job: a click, an arrow or Escape, and in a mission the game
+/// port's button, a view or a bomb.
+pub(crate) fn press_button(cpu: &mut Cpu, button: u8, down: bool) {
     let dos = cpu.host.timers.dos;
     if dos {
         match button {
@@ -325,8 +389,7 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
                 if !down && cpu.host.pad.back_sent_f12 {
                     super::pc::key(cpu, SCAN_F12, false);
                 } else if !down && cpu.host.pad.back_since.is_some() {
-                    let yes = if GERMAN.load(std::sync::atomic::Ordering::Relaxed) { SCAN_J } else { SCAN_Y };
-                    tap(cpu, yes);
+                    tap_yes(cpu);
                 }
                 let pad = &mut cpu.host.pad;
                 pad.back_since = if down { Some(Instant::now()) } else { None };

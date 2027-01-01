@@ -411,6 +411,7 @@ pub fn step(cpu: &mut Cpu, view: &View, panel: &mut Panel) -> Vec<Action> {
                 }
             }
             EVENT_GAMEPAD_REMOVED => panel.later.push(Event(event.0)),
+            kind if crate::host::joystick::is_event(kind) => panel.later.push(Event(event.0)),
             _ => {}
         }
     }

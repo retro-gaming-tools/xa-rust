@@ -7,9 +7,11 @@
 //! the events are timed against the mixer's samples and played by `rustysynth`,
 //! with the free GeneralUser GS bank built into the program (see
 //! `assets/GeneralUser-GS-LICENSE.txt`), so it sounds like a good wavetable
-//! card of the time on every system.
+//! card of the time on every system. A DOS game's XMIDI songs can play on an
+//! emulated FM card instead (`fm_music`).
 
 use crate::cpu::Cpu;
+use recomp_fm::miles::Player;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -41,6 +43,9 @@ const DEFAULT_DIVISION: u32 = 96;
 /// The synthesizer is quieter than a card was: this brings it near the level
 /// of the game's sound effects.
 const LEVEL: f32 = 1.5;
+/// The same for the FM card, from its chip's full scale: the menu's song is as loud as on
+/// the synthesizer (measured 2026-12-25).
+const FM_LEVEL: f32 = 2.4;
 const MIDIERR_STILLPLAYING: u32 = 65;
 const MMSYSERR_INVALHANDLE: u32 = 5;
 
@@ -82,6 +87,8 @@ struct Playing {
 #[derive(Default)]
 pub struct Midi {
     synth: Option<Synthesizer>,
+    /// The FM card, when the player chose one: songs play on it, not on `synth`.
+    fm: Option<Player>,
     stream: Option<Stream>,
     song: Option<Playing>,
     /// `midiOutSetVolume`'s left and right, from 0 to 1.
@@ -204,9 +211,64 @@ pub fn mix(cpu: &mut Cpu, mix: &mut [f32]) -> f32 {
 
 const SAMPLES_PER_TICK: f64 = RATE as f64 / super::xmidi::TICKS_PER_SECOND;
 
+/// What a song's messages go to.
+enum Instrument<'a> {
+    Soundfont(&'a mut Synthesizer),
+    Fm(&'a mut Player),
+}
+
+impl<'a> Instrument<'a> {
+    fn of(synth: &'a mut Option<Synthesizer>, fm: &'a mut Option<Player>) -> Option<Instrument<'a>> {
+        fm.as_mut().map(Instrument::Fm).or(synth.as_mut().map(Instrument::Soundfont))
+    }
+
+    fn message(&mut self, status: u8, first: u8, second: u8) {
+        match self {
+            Instrument::Soundfont(synth) => synth.process_midi_message((status & 0xf) as i32, (status & 0xf0) as i32, first as i32, second as i32),
+            Instrument::Fm(card) => card.message(status, first, second),
+        }
+    }
+
+    /// Ends every note, which then fades as it would.
+    fn end_notes(&mut self) {
+        match self {
+            Instrument::Soundfont(synth) => synth.note_off_all(false),
+            Instrument::Fm(card) => card.silence(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Instrument::Soundfont(synth) => synth.reset(),
+            Instrument::Fm(card) => card.reset(),
+        }
+    }
+
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        match self {
+            Instrument::Soundfont(synth) => synth.render(left, right),
+            Instrument::Fm(card) => card.render(left, right),
+        }
+    }
+
+    /// Takes the song's loudness, 0 to 1. The FM card sets its notes by it, in steps far
+    /// from even, as Miles had it do, so what it plays is only silenced at 0 here.
+    fn gain(&mut self, volume: f32) -> f32 {
+        match self {
+            Instrument::Soundfont(_) => LEVEL * volume,
+            Instrument::Fm(_) if volume == 0.0 => 0.0,
+            Instrument::Fm(_) => FM_LEVEL,
+        }
+    }
+}
+
 /// Plays the events of the song that fall in `mix`, and adds its sound.
 fn mix_song(midi: &mut Midi, mix: &mut [f32]) -> f32 {
-    let Midi { synth: Some(synth), song: Some(playing), left, right, .. } = midi else { return 0.0 };
+    let Midi { synth, fm, song: Some(playing), left, right, .. } = midi else { return 0.0 };
+    let Some(mut instrument) = Instrument::of(synth, fm) else { return 0.0 };
+    if let Instrument::Fm(card) = &mut instrument {
+        card.set_volume((playing.volume * 127.0).round() as u8);
+    }
     let frames = mix.len() / 2;
     left.resize(frames, 0.0);
     right.resize(frames, 0.0);
@@ -227,25 +289,25 @@ fn mix_song(midi: &mut Midi, mix: &mut [f32]) -> f32 {
                     let now = playing.now;
                     playing.sounding.retain(|&(ends, channel, note)| {
                         if ends <= now {
-                            synth.process_midi_message(channel as i32, 0x80, note as i32, 0);
+                            instrument.message(0x80 | channel, note, 0);
                         }
                         ends > now
                     });
                 } else if event <= playing.now {
                     match playing.song.events[playing.next].1 {
                         super::xmidi::Event::Message(status, first, second) => {
-                            synth.process_midi_message((status & 0xf) as i32, (status & 0xf0) as i32, first as i32, second as i32);
+                            instrument.message(status, first, second);
                         }
                         super::xmidi::Event::Note(status, note, velocity, length) => {
                             let channel = status & 0xf;
-                            synth.process_midi_message(channel as i32, 0x90, note as i32, velocity as i32);
+                            instrument.message(0x90 | channel, note, velocity);
                             playing.sounding.push((playing.now + length as f64, channel, note));
                         }
                     }
                     playing.next += 1;
                 } else {
                     // The end: again, or done.
-                    synth.note_off_all(false);
+                    instrument.end_notes();
                     playing.sounding.clear();
                     match playing.repeats {
                         Some(0) => playing.done = true,
@@ -264,7 +326,7 @@ fn mix_song(midi: &mut Midi, mix: &mut [f32]) -> f32 {
                 playing.now += run as f64 / SAMPLES_PER_TICK;
             }
         }
-        synth.render(&mut left[done..done + run], &mut right[done..done + run]);
+        instrument.render(&mut left[done..done + run], &mut right[done..done + run]);
         done += run;
     }
     let mut peak = 0f32;
@@ -275,7 +337,7 @@ fn mix_song(midi: &mut Midi, mix: &mut [f32]) -> f32 {
                 playing.fade = None;
             }
         }
-        let gain = LEVEL * playing.volume;
+        let gain = instrument.gain(playing.volume);
         let (left, right) = (left[index] * gain, right[index] * gain);
         output[0] += left;
         output[1] += right;
@@ -288,23 +350,29 @@ fn mix_song(midi: &mut Midi, mix: &mut [f32]) -> f32 {
 /// from its start, once, when `song_start` comes.
 pub fn song_load(cpu: &mut Cpu, song: super::xmidi::Song) {
     let midi = &mut cpu.host.audio.midi;
-    if midi.synth.is_none() {
+    if midi.synth.is_none() && midi.fm.is_none() {
         midi.synth = synthesizer();
     }
     let volume = midi.song.as_ref().map_or(1.0, |playing| playing.volume);
     midi.song = Some(Playing { song, next: 0, now: 0.0, sounding: Vec::new(), playing: false, repeats: Some(0), volume, fade: None, done: true });
 }
 
-fn song_mut(cpu: &mut Cpu) -> Option<(&mut Playing, &mut Option<Synthesizer>)> {
-    let midi = &mut cpu.host.audio.midi;
-    midi.song.as_mut().map(|playing| (playing, &mut midi.synth))
+/// For the same mods: the instrument files a game has for FM cards, by their name without
+/// the ending. Songs play with them if the player chose such a card.
+pub fn song_instruments(cpu: &mut Cpu, name: &str) {
+    cpu.host.audio.midi.fm = super::fm_music::card_with(cpu, name);
+}
+
+fn song_mut(cpu: &mut Cpu) -> Option<(&mut Playing, Option<Instrument<'_>>)> {
+    let Midi { synth, fm, song, .. } = &mut cpu.host.audio.midi;
+    song.as_mut().map(|playing| (playing, Instrument::of(synth, fm)))
 }
 
 /// Plays the song from its start, with the synthesizer's channels reset.
 pub fn song_start(cpu: &mut Cpu) {
-    if let Some((playing, synth)) = song_mut(cpu) {
-        if let Some(synth) = synth.as_mut() {
-            synth.reset();
+    if let Some((playing, instrument)) = song_mut(cpu) {
+        if let Some(mut instrument) = instrument {
+            instrument.reset();
         }
         (playing.next, playing.now, playing.playing, playing.done) = (0, 0.0, true, false);
         playing.sounding.clear();
@@ -313,11 +381,11 @@ pub fn song_start(cpu: &mut Cpu) {
 
 /// Pauses the song, or plays on from where it paused.
 pub fn song_pause(cpu: &mut Cpu, paused: bool) {
-    if let Some((playing, synth)) = song_mut(cpu) {
+    if let Some((playing, instrument)) = song_mut(cpu) {
         playing.playing = !paused;
         if paused {
-            if let Some(synth) = synth.as_mut() {
-                synth.note_off_all(false);
+            if let Some(mut instrument) = instrument {
+                instrument.end_notes();
             }
             // The notes that were cut off don't end again later.
             playing.sounding.clear();
@@ -519,6 +587,29 @@ mod tests {
         let stream = Stream { handle: 1, callback: 0, instance: 0, kind: 0, division: 96, tempo: DEFAULT_TEMPO, queue: VecDeque::new(), at: 0, waiting: None, playing: true };
         let half_second = stream.samples_per_tick() * 96.0;
         assert!((half_second - RATE as f64 / 2.0).abs() < 1e-6);
+    }
+
+    /// A song of one long note plays on the FM card when there is one, at the song's
+    /// loudness, and not at all at 0.
+    #[test]
+    fn a_song_plays_on_the_fm_card() {
+        use super::super::xmidi::{Event, Song};
+        // One instrument, a plain sine: table, end, length, transposition, registers.
+        let bank = [&[0u8, 0, 8, 0, 0, 0, 0xff, 0xff, 14, 0, 0][..], &[0x21, 0x3f, 0xf0, 0x0f, 0, 0, 0x21, 0, 0xf0, 0x0f, 0][..]].concat();
+        let loudest = |volume: f32| {
+            let song = Song { events: vec![(0, Event::Note(0x90, 69, 127, 1000))], length: 2000 };
+            let playing = Playing { song, next: 0, now: 0.0, sounding: Vec::new(), playing: true, repeats: Some(0), volume, fade: None, done: false };
+            let card = Player::new(recomp_fm::miles::Card::Opl3, recomp_fm::miles::Bank::parse(&bank).unwrap());
+            let mut midi = Midi { fm: Some(card), song: Some(playing), ..Midi::default() };
+            let mut mix = vec![0.0; 8820];
+            let peak = mix_song(&mut midi, &mut mix);
+            assert!(midi.synth.is_none());
+            assert_eq!(peak, mix.iter().fold(0f32, |peak, sample| peak.max(sample.abs())));
+            peak
+        };
+        let (full, half) = (loudest(1.0), loudest(0.5));
+        assert!(full > 0.1 && half > 0.0 && half < full / 4.0, "{full} and {half}");
+        assert_eq!(loudest(0.0), 0.0);
     }
 
     #[test]

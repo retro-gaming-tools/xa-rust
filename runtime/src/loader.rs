@@ -529,6 +529,13 @@ fn check_folder(game: &Game, folder: &str) -> Result<(), String> {
     folder_fit(game, folder).map(|_| ())
 }
 
+/// Whether `folder`, which isn't the game, belongs to the game `above` it: one below a game
+/// folder does, but of a repacked game only one with the installed game or the CD's image in
+/// it. Any other folder there, such as one of videos, was picked by mistake.
+pub(crate) fn is_inside_game(game: &Game, folder: &std::path::Path, above: &std::path::Path) -> bool {
+    check_folder(game, &above.to_string_lossy()).is_ok() || repack_in(game, above).is_some_and(|repack| repack.install.starts_with(folder) || repack.image.starts_with(folder))
+}
+
 /// Whether a folder or disc image passes its check with a release nobody tried
 /// (`Fit::Untested`), for the launcher's warning. A repacked game is its installed game.
 pub(crate) fn untested_in(game: &Game, place: &str) -> bool {
@@ -743,24 +750,155 @@ pub(crate) fn playable_folder(game: &Game, chosen: &str, progress: &mut dyn FnMu
 pub(crate) fn choose_cd_music(image: &std::path::Path, target: &std::path::Path) {
     if let Some(config) = find_file(&target.display().to_string(), "INIT.CFG") {
         host::cue::prefer_cd_music(image, &config);
-        use_controller(&config);
+        write_config(&config, &controller_lines());
     }
 }
 
-/// The game's reset of its controls, and a folder unpacked before the
-/// controller came, leave the disc's bindings (forward and back on a/z, a/y
-/// on the German disc, height on the left stick). Those get the controller's again at each
-/// start; bindings the player chose in Controls Setup stay.
-fn restore_controller(folder: &str) {
+/// Which of the port's own layouts `INIT.CFG` gets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    Controller,
+    /// The controller's in place of what the player set in Adjust Controls.
+    ControllerOverOwn,
+    Keyboard,
+}
+
+/// The layout a start puts into `INIT.CFG`, or `None` to leave it. With a controller or a
+/// joystick it's always the port's: the *Controls* list, in the launcher and in the game, says
+/// what each stick and button does, and that only holds on this layout (user, 2026-12-31: the
+/// launcher's controls did nothing after a change in Adjust Controls). Only a player who chose
+/// "no joystick" in Controls Setup keeps their keys. Without a controller, the disc's own layout
+/// changes, and any that needs a joystick to fly (user, 2026-12-31: the keyboard did nothing).
+fn layout_for(text: &str, controller: bool) -> Option<Layout> {
+    let disc = is_disc_binding(text);
+    if !controller {
+        return (disc || needs_joystick(text)).then_some(Layout::Keyboard);
+    }
+    if disc || is_port_keyboard(text) {
+        return Some(Layout::Controller);
+    }
+    (!is_port_controller(text) && !joystick_is_off(text)).then_some(Layout::ControllerOverOwn)
+}
+
+fn joystick_is_off(text: &str) -> bool {
+    has_line(text, "JOYSTICKTYP=NO")
+}
+
+/// The player's own keyboard controls, beside `INIT.CFG`, while the controller's layout is in it.
+const OWN_CONTROLS: &str = "INIT.OWN";
+
+/// The lines `OWN_CONTROLS` is kept for.
+const CONTROL_LINES: [&str; 13] =
+    ["STEERING", "JOYSTICKTYP", "JOY1X", "JOY1Y", "JOY2X", "JOY2Y", "SLIDE", "FORBACK", "ROTATE", "HEIGHT", "SHOOT", "CHANGEWEAPON", "ROCKET"];
+
+/// The rest of the game's functions, as the disc has them.
+const OTHER_FUNCTIONS: [(&str, &str); 18] = [
+    ("SELECTENEMY2", "TAB"), ("SMARTBOMB", "SPACE"), ("FREEZEBOMB", "t"), ("RADARZOOM", "r"), ("INTERNEXTERN", "0"), ("VIRTUALCOCKPIT", "9"),
+    ("HUD", "3"), ("VIEWFRONT", "8"), ("VIEWBACK", "2"), ("VIEWLEFT", "4"), ("VIEWRIGHT", "6"), ("VIEWUP", "7"), ("VIEWDOWN", "1"),
+    ("EXTERNCAMERA", "5"), ("SETEXTERNCAMERA", ","), ("ZOOMPLUS", "+"), ("ZOOMMINUS", "-"), ("ZOOMRESET", "*"),
+];
+
+fn value_of<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
+    text.lines().filter_map(|line| line.split_once('=')).find(|(name, _)| name.trim().eq_ignore_ascii_case(wanted)).map(|(_, value)| value.trim())
+}
+
+/// The controller's layout for a file with controls of the player's own. The other functions
+/// keep their keys, unless one is on a joystick button: the game takes no key at all when one
+/// is there twice, so then they all go back to the disc's.
+fn controller_lines_over(text: &str) -> Vec<(&'static str, String)> {
+    let mut lines: Vec<(&str, String)> = controller_lines().into_iter().filter(|(name, _)| *name != "BRIEFING").collect();
+    lines.extend(disc_buttons().into_iter().filter(|(name, _)| *name != "SELECTENEMY2"));
+    let on_a_button = |name: &str| value_of(text, name).is_some_and(|value| ["JY1BT", "JY2BT"].iter().any(|button| value.contains(button)));
+    if OTHER_FUNCTIONS.iter().any(|(name, _)| on_a_button(name)) || on_a_button("FIXKAMERA") {
+        lines.extend(OTHER_FUNCTIONS.map(|(name, key)| (name, format!("KEY@{key}"))));
+        lines.push(("FIXKAMERA", "KEY@RSHIFT".to_string()));
+    }
+    lines
+}
+
+/// Whether the helicopter flies without a joystick's axes, so that the controls are of use to a
+/// player who has none connected.
+fn flies_without_joystick(text: &str) -> bool {
+    ["SLIDE", "FORBACK", "ROTATE", "HEIGHT"].iter().all(|name| value_of(text, name).is_some_and(|value| !value.to_ascii_uppercase().starts_with("JOY@")))
+}
+
+/// Whether the helicopter can't be flown with nothing connected. The game's own control types
+/// bring their keys, whatever the file has, as long as its joystick is off.
+fn needs_joystick(text: &str) -> bool {
+    !flies_without_joystick(text) && !(joystick_is_off(text) && !has_line(text, "STEERING=INDIVIDUAL"))
+}
+
+/// The controls in `OWN_CONTROLS`, if there are any.
+fn own_lines(own: &std::path::Path) -> Option<Vec<(&'static str, String)>> {
+    let data = std::fs::read(own).ok()?;
+    let text = String::from_utf8_lossy(&data);
+    let names = CONTROL_LINES.into_iter().chain(["SELECTENEMY1", "FIXKAMERA"]).chain(OTHER_FUNCTIONS.map(|(name, _)| name));
+    Some(names.filter_map(|name| Some((name, value_of(&text, name)?.to_string()))).collect())
+}
+
+/// Whether a controller is there that the game doesn't listen to, as the player chose "no
+/// joystick" in it. Told once, when a button is pressed (`button_pressed`).
+static JOYSTICK_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn button_pressed(cpu: &mut crate::cpu::Cpu) {
+    if JOYSTICK_OFF.swap(false, std::sync::atomic::Ordering::Relaxed) && !crate::runlog::automated() {
+        host::show_note(cpu, "The game's joystick is off: Options, Controls Setup");
+    }
+}
+
+/// Whether this start flies by the keyboard because there was no controller, for the note
+/// when one is connected later (`controller_connected`).
+static KEYBOARD_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A controller connected while the game runs flies only after a restart when the port chose
+/// the keyboard: the game reads `INIT.CFG` once, at its start. Told once.
+pub(crate) fn controller_connected(cpu: &mut crate::cpu::Cpu) {
+    if KEYBOARD_LAYOUT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        host::show_note(cpu, "Restart to fly with the controller or joystick");
+    }
+}
+
+/// Puts the controls into the port's layout at each start (`layout_for`): the controller's when
+/// one or a joystick is connected, else the player's own keys or the original's.
+fn settle_controls(folder: &str, controller: bool) {
     let Some(config) = find_file(folder, "INIT.CFG") else { return };
     let Ok(data) = std::fs::read(&config) else { return };
     let text = String::from_utf8_lossy(&data);
     let german = text.lines().any(|line| line.trim().eq_ignore_ascii_case("LANGUAGE=GERMAN"));
     host::gamepad::GERMAN.store(german, std::sync::atomic::Ordering::Relaxed);
-    if is_disc_binding(&text) {
-        use_controller(&config);
+    let own = config.with_file_name(OWN_CONTROLS);
+    if is_disc_binding(&text) && !is_port_keyboard(&text) {
+        // A reset in the game: the player's own aren't wanted any more.
+        let _ = std::fs::remove_file(&own);
     }
+    match layout_for(&text, controller) {
+        Some(Layout::Controller) if is_port_keyboard(&text) => write_config(&config, &[controller_lines(), disc_buttons()].concat()),
+        Some(Layout::Controller) => write_config(&config, &controller_lines()),
+        // Not without the copy, or the player's keys would be lost.
+        Some(Layout::ControllerOverOwn) if !flies_without_joystick(&text) || std::fs::write(&own, &data).is_ok() => {
+            write_config(&config, &controller_lines_over(&text));
+        }
+        Some(Layout::ControllerOverOwn) => println!("the game's own controls stay: {} can't be written", own.display()),
+        Some(Layout::Keyboard) => match own_lines(&own) {
+            Some(lines) => {
+                println!("no controller: the player's own keys are back, from {}", own.display());
+                write_config(&config, &lines);
+            }
+            None => write_config(&config, &keyboard_lines()),
+        },
+        None => {}
+    }
+    let settled = std::fs::read(&config).map(|data| String::from_utf8_lossy(&data).into_owned()).unwrap_or_default();
+    // What a joystick's buttons press, which is what the game has for each function.
+    host::joystick::read_game_bindings(&settled, german);
+    KEYBOARD_LAYOUT.store(!controller && layout_for(&settled, true).is_some(), std::sync::atomic::Ordering::Relaxed);
+    CONTROLLER_LAYOUT.store(is_port_controller(&settled), std::sync::atomic::Ordering::Relaxed);
+    JOYSTICK_OFF.store(controller && joystick_is_off(&settled), std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Whether this start flies by the controller's layout, for the note when the player changes the
+/// controls in the game (`config_closed`). Taken when it's told: once a session.
+static CONTROLLER_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the game wrote to `INIT.CFG` since it last closed it.
 static CONFIG_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -783,14 +921,21 @@ static TOLD_OF_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// again, the player reset the controls in Adjust Controls, which the game
 /// applies at once and writes when the player leaves that screen (user's
 /// test, 2026-11-29); the controller's come back only at the next start
-/// (`restore_controller`), so the player is told (user, 2026-11-29: "just
-/// the fallback with the message"). Once a session.
+/// (`settle_controls`), so the player is told (user, 2026-11-29: "just
+/// the fallback with the message"). Once a session. Any other change of the controls there
+/// lasts as long, which a note says.
 pub(crate) fn config_closed(cpu: &mut crate::cpu::Cpu, path: &std::path::Path) {
-    if !is_config(path) || !CONFIG_WRITTEN.swap(false, std::sync::atomic::Ordering::Relaxed) || TOLD_OF_RESET.load(std::sync::atomic::Ordering::Relaxed) {
+    if !is_config(path) || !CONFIG_WRITTEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let Ok(data) = std::fs::read(path) else { return };
-    if !is_disc_binding(&String::from_utf8_lossy(&data)) {
+    let text = String::from_utf8_lossy(&data);
+    // The game uses a new key at once, so the controller's buttons press that one from now on.
+    host::joystick::read_game_bindings(&text, host::gamepad::GERMAN.load(std::sync::atomic::Ordering::Relaxed));
+    if layout_for(&text, true) == Some(Layout::ControllerOverOwn) && CONTROLLER_LAYOUT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        host::show_note(cpu, "The port's Controls list counts again after a restart");
+    }
+    if !is_disc_binding(&text) || is_port_keyboard(&text) || TOLD_OF_RESET.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     TOLD_OF_RESET.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -816,7 +961,7 @@ fn reset_message(german: bool) -> (&'static str, &'static str) {
 /// back on a and z, or a and y on the German disc, where a German keyboard
 /// has y (user, 2026-12-12: no message after a reset in the German game).
 fn is_disc_binding(text: &str) -> bool {
-    let has = |wanted: &str| text.lines().any(|line| line.trim().eq_ignore_ascii_case(wanted));
+    let has = |wanted: &str| has_line(text, wanted);
     (has("FORBACK=KEY@<NO_KEY>@a@z") || has("FORBACK=KEY@<NO_KEY>@a@y")) && has("HEIGHT=JOY@<NO_KEY>@Y_AXES_1_N")
 }
 
@@ -829,14 +974,155 @@ fn only_the_discs_bindings_are_replaced() {
     assert!(!is_disc_binding("FORBACK=KEY@<NO_KEY>@w@s\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\n"));
 }
 
-/// The controller as the game's joystick from the start (see
+/// The controls of the English disc's `INIT.CFG`.
+#[cfg(test)]
+const DISC_CONTROLS: &str = "BRIEFING=2\r\nSTEERING=NORMAL\r\nJOYSTICKTYP=NO\r\nPEDALS=OFF\r\nSLIDE=JOY@ALT@X_AXES_1\r\nFORBACK=KEY@<NO_KEY>@a@z\r\n\
+ROTATE=JOY@<NO_KEY>@X_AXES_1\r\nHEIGHT=JOY@<NO_KEY>@Y_AXES_1_N\r\nSHOOT=KEY@JY1BTA\r\nCHANGEWEAPON=KEY@JY2BTB\r\nROCKET=KEY@JY2BTA\r\n\
+SELECTENEMY1=KEY@JY1BTB\r\nSELECTENEMY2=KEY@TAB\r\nJOY1X=240@505@966\r\nJOY1Y=175@670@1020\r\nJOY2X=651@671@1021\r\nJOY2Y=0@653@1306\r\n";
+
+/// A player without a controller gets the original's keys, or their own, and the controller's
+/// layout is back when one is connected, whatever was set in the game.
+#[cfg(test)]
+#[test]
+fn the_controls_follow_the_controller() {
+    let _turn = host::joystick::tests::take_turn();
+    let folder = std::env::temp_dir().join(format!("loader-test-controls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let config = folder.join("INIT.CFG");
+    let start = |text: Option<&str>, controller: bool| {
+        if let Some(text) = text {
+            std::fs::write(&config, text).unwrap();
+        }
+        settle_controls(&folder.display().to_string(), controller);
+        std::fs::read_to_string(&config).unwrap()
+    };
+    let with = start(Some(DISC_CONTROLS), true);
+    assert!(is_port_controller(&with), "{with}");
+    assert_eq!(start(None, true), with, "nothing left to do");
+
+    // Without one: the original's keys, nothing else changed.
+    let without = start(None, false);
+    assert!(is_port_keyboard(&without) && has_line(&without, "STEERING=NORMAL") && has_line(&without, "JOYSTICKTYP=NO"), "{without}");
+    assert_eq!(without.lines().count(), DISC_CONTROLS.lines().count());
+    assert_eq!(start(None, false), without);
+    assert!(is_port_keyboard(&start(Some(DISC_CONTROLS), false)), "a disc never started before");
+
+    // The game saves its keys over the bindings; the controller still gets all of its own back.
+    let saved = without
+        .replace("SHOOT=KEY@JY1BTA", "SHOOT=KEY@STRG")
+        .replace("CHANGEWEAPON=KEY@JY2BTB", "CHANGEWEAPON=KEY@BS")
+        .replace("ROCKET=KEY@JY2BTA", "ROCKET=KEY@RETURN")
+        .replace("SELECTENEMY1=KEY@JY1BTB", "SELECTENEMY1=KEY@TAB")
+        .replace("SELECTENEMY2=KEY@TAB", "SELECTENEMY2=KEY@q")
+        .replace("FORBACK=JOY@<NO_KEY>@Y_AXES_1_N", "FORBACK=KEY@<NO_KEY>@UP@DOWN");
+    assert_eq!(start(Some(&saved), false), saved);
+    assert_eq!(start(Some(&saved), true), with);
+
+    // "No joystick" chosen in the game: the keys stay though a controller is there.
+    let keys_chosen = with.replace("STEERING=INDIVIDUAL", "STEERING=NORMAL").replace("JOYSTICKTYP=4BUTTON", "JOYSTICKTYP=NO");
+    assert_eq!(start(Some(&keys_chosen), true), keys_chosen);
+    assert_eq!(start(Some(&keys_chosen), false), keys_chosen);
+
+    // Changed in Adjust Controls, as the user had it (2026-12-31): the port's list counts again.
+    let mixed = with.replace("SLIDE=JOY@<NO_KEY>@X_AXES_2", "SLIDE=JOY@<NO_KEY>@X_AXES_1").replace("ROTATE=JOY@<NO_KEY>@X_AXES_1", "ROTATE=KEY@<NO_KEY>@LEFT@RIGHT");
+    let swapped = with.replace("SHOOT=KEY@JY1BTA", "SHOOT=KEY@JY1BTB").replace("SELECTENEMY1=KEY@JY1BTB", "SELECTENEMY1=KEY@JY1BTA");
+    let preset = with.replace("STEERING=INDIVIDUAL", "STEERING=ARCADE");
+    for chosen in [&mixed, &swapped, &preset] {
+        assert!(is_port_keyboard(&start(Some(chosen), false)), "nothing to fly it with: {chosen}");
+        assert_eq!(start(Some(chosen), true), with);
+        assert!(is_port_keyboard(&start(None, false)), "of no use without a joystick, so not kept");
+    }
+
+    // The game's reset puts the second target key on Q, and the file keeps it (the user's, XA-T7).
+    let after_reset = with.replace("SELECTENEMY2=KEY@TAB", "SELECTENEMY2=KEY@q");
+    assert_eq!(start(Some(&after_reset), true), after_reset);
+    assert!(is_port_keyboard(&start(None, false)));
+
+    // Keys of their own are kept for a start without a controller, more than once.
+    let keys = with
+        .replace("SLIDE=JOY@<NO_KEY>@X_AXES_2", "SLIDE=KEY@<NO_KEY>@q@e")
+        .replace("FORBACK=JOY@<NO_KEY>@Y_AXES_1_N", "FORBACK=KEY@<NO_KEY>@w@s")
+        .replace("ROTATE=JOY@<NO_KEY>@X_AXES_1", "ROTATE=KEY@<NO_KEY>@a@d")
+        .replace("HEIGHT=JOY@<NO_KEY>@Y_AXES_2_N", "HEIGHT=KEY@<NO_KEY>@UP@DOWN")
+        .replace("SHOOT=KEY@JY1BTA", "SHOOT=KEY@SPACE");
+    assert_eq!(start(Some(&keys), true), with);
+    assert_eq!(start(None, false), keys);
+    assert_eq!(start(None, true), with);
+    assert_eq!(start(None, false), keys);
+    // Until the player resets the controls in the game.
+    start(Some(DISC_CONTROLS), true);
+    assert!(is_port_keyboard(&start(None, false)));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The game takes no key at all when one is there twice.
+#[cfg(test)]
+#[test]
+fn the_controllers_layout_leaves_no_button_twice() {
+    let named = |lines: &[(&str, String)], wanted: &str| lines.iter().find(|(name, _)| *name == wanted).map(|(_, value)| value.clone());
+    // Other functions keep their keys, and the briefing's setting isn't touched.
+    let own = "BRIEFING=2\r\nSHOOT=KEY@SPACE\r\nSMARTBOMB=KEY@b\r\nHUD=KEY@h\r\n";
+    let lines = controller_lines_over(own);
+    assert_eq!((named(&lines, "SHOOT"), named(&lines, "SMARTBOMB"), named(&lines, "BRIEFING")), (Some("KEY@JY1BTA".into()), None, None));
+    // The smart bomb on the first button: that button fires again, so the bomb needs its key.
+    let lines = controller_lines_over("SHOOT=KEY@SPACE\r\nSMARTBOMB=KEY@JY1BTA\r\nHUD=KEY@h\r\n");
+    assert_eq!((named(&lines, "SMARTBOMB"), named(&lines, "HUD")), (Some("KEY@SPACE".into()), Some("KEY@3".into())));
+    let mut keys: Vec<&String> = lines.iter().filter(|(_, value)| value.starts_with("KEY@")).map(|(_, value)| value).collect();
+    let all = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "{lines:?}");
+}
+
+fn has_line(text: &str, wanted: &str) -> bool {
+    text.lines().any(|line| line.trim().eq_ignore_ascii_case(wanted))
+}
+
+fn has_lines(text: &str, wanted: &[(&str, String)]) -> bool {
+    wanted.iter().all(|(name, value)| has_line(text, &format!("{name}={value}")))
+}
+
+/// Whether the controls are the port's for a controller, down to the buttons, which the port
+/// leaves as the disc has them. A new calibration doesn't matter, nor do the other settings, nor
+/// the second key for a target, which the game's own reset puts on another key than the disc.
+fn is_port_controller(text: &str) -> bool {
+    const NOT_CONTROLS: [&str; 6] = ["JOY1X", "JOY1Y", "JOY2X", "JOY2Y", "BRIEFING", "SELECTENEMY2"];
+    let controls: Vec<(&str, String)> = controller_lines().into_iter().chain(disc_buttons()).filter(|(name, _)| !NOT_CONTROLS.contains(name)).collect();
+    has_lines(text, &controls)
+}
+
+/// Whether the controls are the ones the port wrote for a start without a controller. A
+/// player who chooses the same in Controls Setup hasn't `KEYBOARD_MARK`, so theirs stay.
+fn is_port_keyboard(text: &str) -> bool {
+    has_lines(text, &keyboard_lines())
+}
+
+/// The calibration of the second stick's y in the port's keyboard layout, which tells it from
+/// the same choice made by the player. The game keeps the line and has no use for it without
+/// a joystick; it is one count off the port's own (`gamepad::port_calibration`).
+const KEYBOARD_MARK: &str = "100@500@901";
+
+/// The original's own layout for a player without a joystick: arrows to fly and turn, with Alt
+/// to slide, A and Z for the height, Ctrl to fire. The game sets the keys itself for this
+/// control type, whatever the bindings in the file say.
+fn keyboard_lines() -> Vec<(&'static str, String)> {
+    vec![("JOYSTICKTYP", "NO".to_string()), ("STEERING", "NORMAL".to_string()), ("JOY2Y", KEYBOARD_MARK.to_string())]
+}
+
+/// The disc's bindings of the joystick's four buttons. The game writes its keys over them when
+/// it saves the keyboard's layout, so they come back with the controller's.
+fn disc_buttons() -> Vec<(&'static str, String)> {
+    [("SHOOT", "JY1BTA"), ("CHANGEWEAPON", "JY2BTB"), ("ROCKET", "JY2BTA"), ("SELECTENEMY1", "JY1BTB"), ("SELECTENEMY2", "TAB")].map(|(name, key)| (name, format!("KEY@{key}"))).to_vec()
+}
+
+/// The controller as the game's joystick (see
 /// `gamepad::game_port_read`): a 4-button joystick, calibrated to the
 /// runtime's counts, so no calibration is needed. The disc's own controls
-/// already put turning and height on the joystick. Only the named lines
-/// change, and the file keeps its DOS line endings.
-fn use_controller(config: &std::path::Path) {
+/// already put turning and height on the joystick.
+fn controller_lines() -> Vec<(&'static str, String)> {
     let calibrated = host::gamepad::port_calibration();
-    let wanted = [
+    vec![
         ("JOYSTICKTYP", "4BUTTON".to_string()),
         // The game's presets (`NORMAL`, `PILOT`, `ARCADE`) bring their own
         // bindings, so the lines below only count with its own choice.
@@ -856,7 +1142,11 @@ fn use_controller(config: &std::path::Path) {
         // every spoken line without its text box; an installed copy set up
         // on DOS (and the original in the user's recording) has 1.
         ("BRIEFING", "1".to_string()),
-    ];
+    ]
+}
+
+/// Changes the named lines of `INIT.CFG` and nothing else; the file keeps its DOS line endings.
+fn write_config(config: &std::path::Path, wanted: &[(&'static str, String)]) {
     let Ok(data) = std::fs::read(config) else { return };
     let text = String::from_utf8_lossy(&data);
     let changed: String = text
@@ -870,7 +1160,7 @@ fn use_controller(config: &std::path::Path) {
         })
         .collect();
     if changed != text && std::fs::write(config, changed).is_ok() {
-        println!("the controller is the joystick in {}", config.display());
+        println!("controls written to {}: joystick type {}", config.display(), wanted.iter().find(|(name, _)| *name == "JOYSTICKTYP").map_or("unchanged", |(_, value)| value));
     }
 }
 
@@ -1056,6 +1346,8 @@ pub struct Settings {
     /// sets it with the height (`host::aspect::choices`).
     pub aspect: usize,
     pub fullscreen: bool,
+    /// The launcher's *Scaling* is *Actual size* (`recomp_host::scaling`), off by default.
+    pub actual_size: bool,
     /// Whether each picture waits for the display's refresh, so none is torn. Off by default.
     pub vsync: bool,
     /// Whether Glide is drawn by the processor, only as `--drawing=processor` asks: the
@@ -1067,6 +1359,8 @@ pub struct Settings {
     /// or 8 (`recomp_msaa`). The launcher's *Anti-aliasing* row, `--msaa=N`, or the hotkey's last
     /// choice.
     pub msaa: i32,
+    /// What plays the game's MIDI music (`host::fm_music`): the soundfont unless chosen.
+    pub midi_music: host::fm_music::MidiMusic,
     /// Whether settings, `recomp.log` and unpacked discs go to the XDG folders (Linux).
     pub xdg: bool,
     /// Whether later starts go straight into the game, past the launcher.
@@ -1117,8 +1411,8 @@ pub fn anisotropy_step(wanted: u32) -> u32 {
     [16, 8, 4, 2].into_iter().find(|&step| wanted >= step).unwrap_or(1)
 }
 
-/// Reads `[folder] [--height=480 to 2880, the nearest the aspect offers] [--scale=N, the same as 480·N] [--aspect=4:3|16:10|16:9|21:9|auto, auto the display's own size, 4:3 when only a size is given] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
-/// [--mod-off=NAME] [--mod-on=NAME] [--add-patch=FILE] [--play] [game switches]`.
+/// Reads `[folder] [--height=480 to 2880, the nearest the aspect offers] [--scale=N, the same as 480·N] [--aspect=4:3|16:10|16:9|21:9|auto, auto the display's own size, 4:3 when only a size is given] [--fullscreen] [--scaling=fit|1:1] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
+/// [--midi-music=soundfont|opl3|adlib] [--mod-off=NAME] [--mod-on=NAME] [--add-patch=FILE] [--controller=on|off, whether one counts as connected] [--play] [game switches]`.
 pub(crate) fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
     // `--scale=N` and `RECOMP_SCALE` (the tool's `zoneCheck.scale`) are the
@@ -1135,12 +1429,14 @@ pub(crate) fn settings_from_arguments(game: &Game, arguments: &[String]) -> Sett
         height,
         aspect: arguments.iter().find_map(|argument| host::aspect::index_of(argument.strip_prefix("--aspect=")?)).unwrap_or(unshaped),
         fullscreen: has("--fullscreen"),
-        // Off unless asked for or saved: the launcher's VSync row and the F7 hotkey turn it on
+        actual_size: arguments.iter().any(|argument| argument.strip_prefix("--scaling=").is_some_and(recomp_host::scaling::named)),
+        // Off unless asked for or saved: the launcher's VSync row and the F9 hotkey turn it on
         // (user, 2026-12-11; it was on by default before).
         vsync: has("--vsync=on"),
         processor: has("--drawing=processor"),
         anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
         msaa: recomp_msaa::from_arguments(arguments).unwrap_or(1),
+        midi_music: host::fm_music::from_arguments(arguments).unwrap_or_default(),
         xdg: host::launcher::xdg_on(),
         skip_launcher: false,
         switches: game.switches.iter().map(|(name, _, _)| has(name)).collect(),
@@ -1199,6 +1495,9 @@ pub fn run(game: &'static Game) {
     if settings.fullscreen {
         std::env::set_var("RECOMP_FULLSCREEN", "1");
     }
+    if settings.actual_size {
+        std::env::set_var(recomp_host::scaling::VARIABLE, recomp_host::scaling::name(true));
+    }
     // Only ever set: the player's own RECOMP_NO_VSYNC wins, as it does for tests.
     if !settings.vsync {
         std::env::set_var("RECOMP_NO_VSYNC", "1");
@@ -1206,6 +1505,7 @@ pub fn run(game: &'static Game) {
     if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
         std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());
     }
+    host::fm_music::choose(settings.midi_music);
     // The player's own RECOMP_MSAA wins, as it does for tests.
     if std::env::var_os("RECOMP_MSAA").is_none() {
         std::env::set_var("RECOMP_MSAA", settings.msaa.to_string());
@@ -1239,7 +1539,7 @@ pub fn run(game: &'static Game) {
     choose_renderer(game, settings.renderer);
     let command: &'static str = Box::leak(command_with_choices(game, &settings).into_boxed_str());
     log_settings(game, &settings, &folder, command);
-    restore_controller(&folder);
+    settle_controls(&folder, host::gamepad::connected(&arguments));
     let Settings { switches, mods, .. } = settings;
     if let Err(text) = check_files(game, &folder) {
         host::video::show_error(game.title, &text);

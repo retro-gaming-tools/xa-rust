@@ -16,6 +16,10 @@ recomp-host = { path = "../host" }
 recomp-hud = { path = "../hud" }
 # And anti-aliasing (MSAA) for Glide drawn by the graphics card.
 recomp-msaa = { path = "../msaa" }
+# And FM music: an emulated OPL3 and Miles' FM drivers.
+recomp-fm = { path = "../fm" }
+# And joysticks: flight sticks, throttles and pedals, and what their controls do.
+recomp-input = { path = "../input" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

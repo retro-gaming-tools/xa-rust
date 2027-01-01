@@ -17,6 +17,7 @@
 //! error, so gaps show up as they're met, as missing imports do for Windows.
 
 use crate::cpu::Cpu;
+use recomp_host::file_dates::Found;
 use std::collections::HashMap;
 
 /// The flat selector of code, data and stack, based at 0.
@@ -43,7 +44,7 @@ pub struct Dos {
     /// Where `find first` writes what it found (DOS's disk transfer area).
     transfer_area: u32,
     /// What `find first` found and `find next` hands out.
-    found: Vec<(String, bool, u64)>,
+    found: Vec<Found>,
     /// Interrupt handlers the program set: selector and offset.
     pub vectors: HashMap<u8, (u16, u32)>,
     /// Where the next DOS memory block goes.
@@ -271,14 +272,14 @@ fn open(cpu: &mut Cpu, create: bool) -> Result<u32, u32> {
         return Ok(new_handle(cpu, host));
     }
     let writing = create || cpu.eax & 3 != 0;
-    // Extreme Assault's `LORESOLUTION_METHODE` picks a software video mode
-    // for its menus. A copy set up on another machine may name one the
-    // runtime doesn't offer, such as 512 from a DOSBox copy: the game's test
-    // for it fails, it falls back to a high-resolution value, and its menus
-    // then never take input. The game is read 32 instead, the disc's own
-    // value, and the file on disk is left alone.
-    //
-    // Its `SPEAK` picks the briefings' speech: 0 is `DATA.SFX\SPEAK_D`, 1 is
+    // Extreme Assault's list of the video modes that work, which its `SETUP.EXE` wrote after
+    // trying each one on the player's card. A disc has none, and the game then offers all of
+    // them; one from another machine names that card's. So it always reads the runtime's.
+    if !writing && file.eq_ignore_ascii_case("RESTEST.INI") {
+        let host = super::open_memory(cpu, std::path::PathBuf::from(&name), TESTED_MODES.to_vec());
+        return Ok(new_handle(cpu, host));
+    }
+    // Extreme Assault's `SPEAK` picks the briefings' speech: 0 is `DATA.SFX\SPEAK_D`, 1 is
     // `SPEAK_E`. The English disc's own file says 0, but the disc only has
     // `SPEAK_E` (`SETUP.EXE` would have set 1). Without the speech, each of
     // the briefing's first texts ends before it shows, and only the later
@@ -288,9 +289,7 @@ fn open(cpu: &mut Cpu, create: bool) -> Result<u32, u32> {
         if let Ok(text) = std::fs::read(super::game_path(cpu, &name)) {
             let speech_there = |letter: char| super::game_path(cpu, &format!("DATA.SFX\\SPEAK_{letter}")).is_dir();
             let speech = [speech_there('D'), speech_there('E')];
-            let fixed = usable_video_mode(&text);
-            let fixed = speech_with_folder(fixed.as_deref().unwrap_or(&text), speech).or(fixed);
-            if let Some(fixed) = fixed {
+            if let Some(fixed) = speech_with_folder(&text, speech) {
                 let host = super::open_memory(cpu, std::path::PathBuf::from(&name), fixed);
                 return Ok(new_handle(cpu, host));
             }
@@ -305,24 +304,25 @@ fn open(cpu: &mut Cpu, create: bool) -> Result<u32, u32> {
     Ok(new_handle(cpu, host))
 }
 
-/// The low-resolution video modes the runtime offers Extreme Assault, as its
-/// `LORESOLUTION_METHODE` bits: its own start-up test finds these.
-const USABLE_LOW_MODES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x80 | 0x100;
-const LOW_MODE_SETTING: &[u8] = b"LORESOLUTION_METHODE=";
-
-/// `INIT.CFG` with its `LORESOLUTION_METHODE` changed to 32 when it names a
-/// mode the runtime doesn't offer, keeping everything else byte for byte.
-/// `None` when the file is fine as it is.
-fn usable_video_mode(text: &[u8]) -> Option<Vec<u8>> {
-    let start = text.windows(LOW_MODE_SETTING.len()).position(|window| window == LOW_MODE_SETTING)? + LOW_MODE_SETTING.len();
-    let end = start + text[start..].iter().take_while(|byte| byte.is_ascii_digit()).count();
-    let mode: u32 = std::str::from_utf8(&text[start..end]).ok()?.parse().ok()?;
-    if mode.is_power_of_two() && mode & USABLE_LOW_MODES != 0 {
-        return None;
-    }
-    println!("INIT.CFG names video mode {mode}, which isn't offered here: the game is given 32");
-    Some([&text[..start], b"32", &text[end..]].concat())
-}
+/// `RESTEST\RESTEST.INI` as Extreme Assault's `SETUP.EXE` writes it: how many modes it tried,
+/// then for each its number, width, height, method and result, where only 3 is a mode that
+/// works. The methods are the bits of `LORESOLUTION_METHODE` and `HIRESOLUTION_METHODE`. The
+/// game works out the rest from these: 0x40 always, 0x8 and 0x20 from 640x480 in 0x2, 256
+/// colours at 640x480 from 0x100, 0x10 from 0x4, and 0x200 from 0x8 and an MMX processor.
+///
+/// Method 4 (*Half-line HiColor*) and 0x10 with it (*HiColor, emulated*) are left out: they
+/// draw each hicolor pixel twice into a 32-bit mode, which shows purple. A setup made in
+/// DOSBox says the same of method 4. Without this list the game also offers 0x200, whose MMX
+/// code isn't translated and ends it. A saved mode that isn't offered gives way to the one
+/// before it in the game's own list.
+const TESTED_MODES: &[u8] = b"7\r\n\
+0 320 200 2 3\r\n\
+1 320 200 1024 3\r\n\
+2 640 480 2 3\r\n\
+3 640 480 1024 3\r\n\
+4 320 200 4 4\r\n\
+5 320 200 256 3\r\n\
+6 320 200 128 3\r\n";
 
 const SPEAK_SETTING: &[u8] = b"\nSPEAK=";
 
@@ -343,7 +343,7 @@ fn speech_with_folder(text: &[u8], there: [bool; 2]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{speech_with_folder, usable_video_mode};
+    use super::speech_with_folder;
 
     #[test]
     fn speech_follows_the_folder_there() {
@@ -354,12 +354,40 @@ mod tests {
         assert_eq!(speech_with_folder(b"NOTHING=1\r\n", [false, true]), None);
     }
 
+    /// The modes the game makes of the list, worked out as its start does (read in the 1.22
+    /// and 1.23 programs): bit N is its Nth method, ten low ones and then three high ones.
+    fn offered(list: &[u8], mmx: bool) -> Vec<(u32, u32)> {
+        const LOW: [u32; 10] = [0x40, 0x100, 0x80, 0x8, 0x4, 0x20, 0x10, 0x2, 0x400, 0x200];
+        const HIGH: [u32; 3] = [0x100, 0x2, 0x400];
+        let mut mask = 1u32;
+        for line in std::str::from_utf8(list).unwrap().lines().skip(1) {
+            let field: Vec<u32> = line.split(' ').map(|word| word.parse().unwrap()).collect();
+            let [_, width, _, method, result] = field[..] else { panic!("{line}") };
+            if result == 3 {
+                let bit = if width == 320 { LOW.iter().position(|&m| m == method) } else { HIGH.iter().position(|&m| m == method).map(|at| at + 10) };
+                mask |= 1 << bit.unwrap();
+            }
+            for (from, more) in [(0x10, 0x40), (0x800, 0x28), (2, 0x400)] {
+                if mask & from != 0 {
+                    mask |= more;
+                }
+            }
+        }
+        if mmx && mask & 8 != 0 {
+            mask |= 0x200;
+        }
+        (0..13).filter(|bit| mask & 1 << bit != 0).map(|bit| if bit < 10 { (320, LOW[bit]) } else { (640, HIGH[bit - 10]) }).collect()
+    }
+
     #[test]
-    fn unusable_video_mode_becomes_32() {
-        assert_eq!(usable_video_mode(b"A=1\r\nLORESOLUTION_METHODE=512\r\nB=2\r\n").unwrap(), b"A=1\r\nLORESOLUTION_METHODE=32\r\nB=2\r\n");
-        assert_eq!(usable_video_mode(b"LORESOLUTION_METHODE=32\r\n"), None);
-        assert_eq!(usable_video_mode(b"LORESOLUTION_METHODE=256\n"), None);
-        assert_eq!(usable_video_mode(b"NOTHING=1\r\n"), None);
+    fn the_game_is_offered_the_modes_that_work() {
+        let modes = offered(super::TESTED_MODES, false);
+        let low: Vec<u32> = modes.iter().filter(|(width, _)| *width == 320).map(|(_, method)| *method).collect();
+        assert_eq!(low, [0x40, 0x100, 0x80, 0x8, 0x20, 0x2, 0x400]);
+        let high: Vec<u32> = modes.iter().filter(|(width, _)| *width == 640).map(|(_, method)| *method).collect();
+        assert_eq!(high, [0x100, 0x2, 0x400]);
+        assert!(super::TESTED_MODES.starts_with(b"7\r\n"), "the count is that of the lines");
+        assert_eq!(std::str::from_utf8(super::TESTED_MODES).unwrap().lines().count(), 8);
     }
 }
 
@@ -393,26 +421,27 @@ fn find(cpu: &mut Cpu, first: bool) -> Result<u32, u32> {
         let (folder, mask) = pattern.rsplit_once('/').unwrap_or(("", &pattern));
         let directories = cpu.ecx & 0x10 != 0;
         let path = super::kernel32::host_path(cpu, if folder.is_empty() { "." } else { folder });
-        let mut found: Vec<(String, bool, u64)> = std::fs::read_dir(path)
+        let mut found: Vec<Found> = std::fs::read_dir(path)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().to_uppercase();
                 let metadata = entry.metadata().ok()?;
-                (matches(mask, &name) && (directories || !metadata.is_dir())).then_some((name, metadata.is_dir(), metadata.len()))
+                (matches(mask, &name) && (directories || !metadata.is_dir())).then(|| Found::new(name, &metadata))
             })
             .collect();
         found.sort();
         found.reverse();
         cpu.host.dos.found = found;
     }
-    let (name, directory, size) = cpu.host.dos.found.pop().ok_or(if first { FILE_NOT_FOUND } else { NO_MORE_FILES })?;
+    let file = cpu.host.dos.found.pop().ok_or(if first { FILE_NOT_FOUND } else { NO_MORE_FILES })?;
     let area = cpu.host.dos.transfer_area;
-    cpu.fill(area, 43, 0);
-    cpu.w8(area + 0x15, if directory { 0x10 } else { 0x20 });
-    cpu.w32(area + 0x1a, size as u32);
-    cpu.write_string(area + 0x1e, &name);
+    cpu.fill(area, Found::DOS_SIZE, 0);
+    for (place, byte) in file.dos_record().into_iter().enumerate() {
+        cpu.w8(area + place as u32, byte);
+    }
+    cpu.write_string(area + Found::DOS_NAME as u32, &file.name);
     Ok(0)
 }
 
@@ -989,6 +1018,7 @@ pub fn start(cpu: &mut Cpu, stack: u32, program: &str, arguments: &str) {
     // The screen: a DOS program has it from the start.
     if cpu.host.video.is_none() {
         cpu.host.video = super::video::Video::open(cpu.host.title, cpu.host.icon);
+        super::joystick::start(cpu);
     }
 }
 
@@ -1047,5 +1077,43 @@ pub fn interrupt(cpu: &mut Cpu, number: u8) {
         (0x33, _, _) if mouse_call(cpu, ax) => {}
         (0x2f, 0x15, _) if cd_call(cpu) => {}
         _ => panic!("the runtime doesn't have int {number:02x}h with ah={ah:02x} (ax={ax:04x}) yet"),
+    }
+}
+
+#[cfg(test)]
+mod file_date_tests {
+    use super::*;
+    use recomp_host::file_dates;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Until 2026-12-22 every file had a date of 0 here, so Lands of Lore II listed its
+    /// saves by name and not with the newest first.
+    #[test]
+    fn a_search_reports_when_a_file_was_written() {
+        // The time, the date and the name in what DOS writes to the transfer area.
+        const TIME: u32 = 0x16;
+        const DATE: u32 = 0x18;
+        const NAME: u32 = 0x1e;
+        const PATTERN: u32 = 0x2000;
+        const AREA: u32 = 0x3000;
+        let folder = std::env::temp_dir().join(format!("recomp-dos-dates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("SAVE")).unwrap();
+        let saves = [("SG.1", 1_010_000_000), ("SG.2", 1_797_768_000)].map(|(name, seconds)| (name, UNIX_EPOCH + Duration::from_secs(seconds)));
+        for (name, written) in saves {
+            std::fs::File::create(folder.join("SAVE").join(name)).unwrap().set_modified(written).unwrap();
+        }
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        cpu.host.dos.transfer_area = AREA;
+        cpu.write_string(PATTERN, "SAVE\\SG.*");
+        cpu.edx = PATTERN;
+        for (index, (name, written)) in saves.into_iter().enumerate() {
+            assert_eq!(find(&mut cpu, index == 0), Ok(0));
+            let (time, date) = file_dates::dos(written);
+            assert_eq!(cpu.string(AREA + NAME), name);
+            assert_eq!((cpu.r16(AREA + TIME) as u16, cpu.r16(AREA + DATE) as u16), (time, date), "{name}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

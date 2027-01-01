@@ -488,7 +488,9 @@ fn narrow(weight: f64, step: f64, first: &mut i32, last: &mut i32) {
     if step > 0.0 {
         *first = (*first).max((-weight / step).ceil() as i32);
     } else if step < 0.0 {
-        *last = (*last).min((weight / -step).floor() as i32 + 1);
+        // An edge a hair off level has a tiny step: the quotient is then
+        // i32::MAX, and one more would wrap round and drop the row.
+        *last = (*last).min(((weight / -step).floor() as i32).saturating_add(1));
     } else if weight < 0.0 {
         *last = *first;
     }

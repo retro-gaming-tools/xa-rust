@@ -2,6 +2,21 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them.
 
+## 0.8-beta (2027-01-01)
+
+- **Joystick support**: flight sticks, throttles, pedals and the hat fly the game, beside a controller if you like. The stick flies forward and back; a throttle climbs and sinks, or the hat without one. *Strafe left* and *Strafe right* put strafing on the hat or on two buttons, on a controller too.
+- **Calibrate joystick**, a row on the launcher's *Controls* tab: for a joystick that doesn't reach full speed, drifts or jerks. Move each axis to both ends, let go, done. It works with any joystick and is kept for each model.
+- The twist of a joystick doesn't work reliably with every model; the README's *Known limits* says how to switch it off.
+- **Change what the controller and the joystick do**: a list of all functions, on the launcher's new *Controls* tab and in the running game with the **Home** key. Choose a function and press the button or move the stick for it; it counts at once and is kept. It also counts if you changed the controls in the game's own *Adjust Controls* before: with a controller or joystick connected, each start uses the port's list. Your own keys come back when you start without one.
+- **MIDI music on an FM card**: the launcher's new *Sound* tab plays the game's MIDI music on an emulated OPL3 or AdLib card with the game's own instruments, instead of the soundfont (still the default). Set *Music* to MIDI in the game's *Sound Setup* to hear it. On the command line, `--midi-music=opl3` or `adlib`.
+- **Scaling**: a new row on the launcher's *Graphics* tab: *Fit to screen* (as before) or *Actual size*, which shows a picture smaller than your screen unscaled, with black around it.
+- **Flying works without a controller from the first start**: a fresh copy gets the original's keys (arrows, A and Z, Ctrl) when no controller is connected. Before, it was set to the controller only, and keys had to be assigned first. Keys you set yourself are kept. It also works in a copy you played with a controller before.
+- Software renderer: *Resolution Setup* keeps every low-resolution method you choose for the next start (four were forgotten), and the three that don't work (two with purple pictures, and the MMX one, which stopped the game) are greyed out.
+- Picking a folder beside a repacked game's parts, such as one with videos, no longer starts that game.
+- On a computer without a usable graphics card, a piece of the sky could be missing at 21:9 and the HUD's top panels turned white there.
+- Anti-aliasing is on **F3** and VSync on **F9** now, since F6 and F7 are the game's own keys. Keys you chose yourself on the *Hotkeys* tab are kept.
+- The program has a new icon, with the letters **EA**.
+
 ## 0.7-beta (2026-12-15)
 
 - **Widescreen** for the 3Dfx (Glide) version: at 16:10, 16:9 or 21:9 it shows more of the world at the sides, nothing stretched. The cockpit, HUD, menus and briefings stay 4:3 in the middle; the HUD isn't adjusted to widescreen yet. Aiming and the target markers stay where they belong.

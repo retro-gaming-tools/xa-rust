@@ -141,7 +141,14 @@ fn release_sequence(cpu: &mut Cpu) {
     done(cpu, 0);
 }
 
-/// Uninstalling a driver, setting the file prefix for MT-32 timbres: nothing to do.
+/// `AIL_set_GTL_filename_prefix(char *name)`: the FM cards' instruments, `LEVEL_X`.
+fn instruments(cpu: &mut Cpu) {
+    let name = cpu.string(cpu.arg(0));
+    midi::song_instruments(cpu, &name);
+    done(cpu, 0);
+}
+
+/// Uninstalling a driver: nothing to do.
 fn nothing(cpu: &mut Cpu) {
     done(cpu, 0);
 }
@@ -353,7 +360,7 @@ pub fn f_010acc30(cpu: &mut Cpu) { release_sample(cpu) } // AIL_release_sample_h
 pub fn f_010aa750(cpu: &mut Cpu) { release_sequence(cpu) } // AIL_release_sequence_handle
 pub fn f_010acf00(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_DIG_driver
 pub fn f_010aa900(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_MDI_driver
-pub fn f_010a9880(cpu: &mut Cpu) { nothing(cpu) } // AIL_set_GTL_filename_prefix
+pub fn f_010a9880(cpu: &mut Cpu) { instruments(cpu) } // AIL_set_GTL_filename_prefix
 pub fn f_010aa630(cpu: &mut Cpu) { init_sequence(cpu) } // AIL_init_sequence
 pub fn f_010aa580(cpu: &mut Cpu) { start_sequence(cpu) } // AIL_start_sequence
 pub fn f_010aa4d0(cpu: &mut Cpu) { stop_sequence(cpu) } // AIL_stop_sequence
@@ -382,7 +389,7 @@ pub fn f_020abb40(cpu: &mut Cpu) { release_sample(cpu) } // AIL_release_sample_h
 pub fn f_020a9660(cpu: &mut Cpu) { release_sequence(cpu) } // AIL_release_sequence_handle
 pub fn f_020abe10(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_DIG_driver
 pub fn f_020a9810(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_MDI_driver
-pub fn f_020a8790(cpu: &mut Cpu) { nothing(cpu) } // AIL_set_GTL_filename_prefix
+pub fn f_020a8790(cpu: &mut Cpu) { instruments(cpu) } // AIL_set_GTL_filename_prefix
 pub fn f_020a9540(cpu: &mut Cpu) { init_sequence(cpu) } // AIL_init_sequence
 pub fn f_020a9490(cpu: &mut Cpu) { start_sequence(cpu) } // AIL_start_sequence
 pub fn f_020a93e0(cpu: &mut Cpu) { stop_sequence(cpu) } // AIL_stop_sequence
@@ -415,7 +422,7 @@ pub fn f_0309be10(cpu: &mut Cpu) { release_sample(cpu) } // AIL_release_sample_h
 pub fn f_03099930(cpu: &mut Cpu) { release_sequence(cpu) } // AIL_release_sequence_handle
 pub fn f_0309c0e0(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_DIG_driver
 pub fn f_03099ae0(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_MDI_driver
-pub fn f_03098a60(cpu: &mut Cpu) { nothing(cpu) } // AIL_set_GTL_filename_prefix
+pub fn f_03098a60(cpu: &mut Cpu) { instruments(cpu) } // AIL_set_GTL_filename_prefix
 pub fn f_03099810(cpu: &mut Cpu) { init_sequence(cpu) } // AIL_init_sequence
 pub fn f_03099760(cpu: &mut Cpu) { start_sequence(cpu) } // AIL_start_sequence
 pub fn f_030996b0(cpu: &mut Cpu) { stop_sequence(cpu) } // AIL_stop_sequence
@@ -444,7 +451,7 @@ pub fn f_0409b630(cpu: &mut Cpu) { release_sample(cpu) } // AIL_release_sample_h
 pub fn f_04099150(cpu: &mut Cpu) { release_sequence(cpu) } // AIL_release_sequence_handle
 pub fn f_0409b900(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_DIG_driver
 pub fn f_04099300(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_MDI_driver
-pub fn f_04098280(cpu: &mut Cpu) { nothing(cpu) } // AIL_set_GTL_filename_prefix
+pub fn f_04098280(cpu: &mut Cpu) { instruments(cpu) } // AIL_set_GTL_filename_prefix
 pub fn f_04099030(cpu: &mut Cpu) { init_sequence(cpu) } // AIL_init_sequence
 pub fn f_04098f80(cpu: &mut Cpu) { start_sequence(cpu) } // AIL_start_sequence
 pub fn f_04098ed0(cpu: &mut Cpu) { stop_sequence(cpu) } // AIL_stop_sequence
@@ -473,7 +480,7 @@ pub fn f_050948e0(cpu: &mut Cpu) { release_sample(cpu) } // AIL_release_sample_h
 pub fn f_05092400(cpu: &mut Cpu) { release_sequence(cpu) } // AIL_release_sequence_handle
 pub fn f_05094bb0(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_DIG_driver
 pub fn f_050925b0(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_MDI_driver
-pub fn f_05091530(cpu: &mut Cpu) { nothing(cpu) } // AIL_set_GTL_filename_prefix
+pub fn f_05091530(cpu: &mut Cpu) { instruments(cpu) } // AIL_set_GTL_filename_prefix
 pub fn f_050922e0(cpu: &mut Cpu) { init_sequence(cpu) } // AIL_init_sequence
 pub fn f_05092230(cpu: &mut Cpu) { start_sequence(cpu) } // AIL_start_sequence
 pub fn f_05092180(cpu: &mut Cpu) { stop_sequence(cpu) } // AIL_stop_sequence
@@ -503,7 +510,7 @@ pub fn f_060ab760(cpu: &mut Cpu) { release_sample(cpu) } // AIL_release_sample_h
 pub fn f_060a9280(cpu: &mut Cpu) { release_sequence(cpu) } // AIL_release_sequence_handle
 pub fn f_060aba30(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_DIG_driver
 pub fn f_060a9430(cpu: &mut Cpu) { nothing(cpu) } // AIL_uninstall_MDI_driver
-pub fn f_060a83b0(cpu: &mut Cpu) { nothing(cpu) } // AIL_set_GTL_filename_prefix
+pub fn f_060a83b0(cpu: &mut Cpu) { instruments(cpu) } // AIL_set_GTL_filename_prefix
 pub fn f_060a9160(cpu: &mut Cpu) { init_sequence(cpu) } // AIL_init_sequence
 pub fn f_060a90b0(cpu: &mut Cpu) { start_sequence(cpu) } // AIL_start_sequence
 pub fn f_060a9000(cpu: &mut Cpu) { stop_sequence(cpu) } // AIL_stop_sequence

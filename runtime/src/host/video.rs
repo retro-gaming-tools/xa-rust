@@ -5,6 +5,7 @@ use crate::cpu::Cpu;
 use crate::host::gamepad;
 use crate::host::gl::{self, Cover, Gl};
 use crate::sys;
+use recomp_host::scaling;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ mod dialog;
 mod menu_art;
 pub mod controls;
 pub mod menu;
+mod setup;
 
 const INIT_VIDEO: u32 = 0x20;
 const INIT_GAMEPAD: u32 = 0x2000;
@@ -192,12 +194,11 @@ impl GlScreen {
         Some((screen, renderer, vsync))
     }
 
-    /// Where the picture is in a window of this size: x, y, width and height.
-    /// `shape` is the picture's size (`Video::picture`).
-    fn area(&self, window: Pointer, in_pixels: bool, shape: (c_int, c_int)) -> (c_int, c_int, c_int, c_int) {
+    /// The window's size, in pixels or in the points the mouse counts in.
+    fn window_size(&self, window: Pointer, in_pixels: bool) -> (c_int, c_int) {
         let (mut width, mut height) = (0, 0);
         unsafe { (if in_pixels { self.size_in_pixels } else { self.size })(window, &mut width, &mut height) };
-        gl::letterbox((width, height), shape)
+        (width, height)
     }
 }
 
@@ -246,6 +247,20 @@ impl Columns {
         let left = (self.first as i64 * width as i64 / self.count as i64) as c_int;
         let whole = (self.picture.0 as i64 * width as i64 / self.count as i64) as c_int;
         ((x - left, y, whole, height), shown)
+    }
+
+    /// Where the picture goes in a window of this many pixels. With *Actual size* chosen, a
+    /// picture that fits goes unscaled in the middle, menus too. Otherwise a frame with black
+    /// sides (`middle_only`) has its game columns fill the window's largest 4:3 area, and any
+    /// other is as large as its shape fits.
+    fn placed(&self, window: (c_int, c_int), middle_only: bool, actual: bool) -> (c_int, c_int, c_int, c_int) {
+        if let Some(area) = scaling::actual_area(window, self.picture, actual) {
+            area
+        } else if middle_only && self.first > 0 {
+            self.middle_filling(window).0
+        } else {
+            gl::letterbox(window, self.picture)
+        }
     }
 
     /// The part of the picture's area that holds the game's columns.
@@ -313,6 +328,8 @@ pub struct Video {
     /// Whether the frame shown has black sides (Glide's `front_is_middle_only`):
     /// then its game columns alone fill the window's 4:3 area (`Columns::middle_filling`).
     middle_only: bool,
+    /// The launcher's *Scaling* is *Actual size*: the picture unscaled (with OpenGL).
+    actual_size: bool,
     set_logical: unsafe extern "C" fn(Pointer, c_int, c_int, c_int) -> bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
@@ -467,6 +484,7 @@ impl Video {
                 canvas: WIDTH,
                 columns: Columns::GAME,
                 middle_only: false,
+                actual_size: scaling::chosen(),
                 set_logical,
                 vsync,
                 set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
@@ -570,16 +588,12 @@ impl Video {
         self.gl.as_ref().map(|screen| screen.gl)
     }
 
-    /// Where the picture goes in the window, in its points or pixels: for a
-    /// frame with black sides (`middle_only`) so that its game columns fill the
-    /// window's largest 4:3 area, otherwise as large as its shape fits.
+    /// Where the picture goes in the window, in its points or pixels
+    /// (`Columns::placed`, which counts in pixels).
     fn placed(&self, screen: &GlScreen, in_pixels: bool) -> (c_int, c_int, c_int, c_int) {
-        if self.middle_only && self.columns.first > 0 {
-            let (mut width, mut height) = (0, 0);
-            unsafe { (if in_pixels { screen.size_in_pixels } else { screen.size })(self.window, &mut width, &mut height) };
-            return self.columns.middle_filling((width, height)).0;
-        }
-        screen.area(self.window, in_pixels, self.columns.picture)
+        let pixels = screen.window_size(self.window, true);
+        let area = self.columns.placed(pixels, self.middle_only, self.actual_size);
+        if in_pixels { area } else { scaling::in_points(area, pixels, screen.window_size(self.window, false)) }
     }
 
     /// Turns a mouse event's window position into the game's.
@@ -948,12 +962,16 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 _ => {}
             }
         }
+        kind if crate::host::joystick::is_event(kind) => crate::host::joystick::handle(cpu, &event.0),
+        // A flight stick that SDL takes for a gamepad is a joystick here already.
+        EVENT_GAMEPAD_ADDED if crate::host::joystick::owns(cpu, event.u32_at(16)) => {}
         EVENT_GAMEPAD_ADDED => {
             if let Some(video) = cpu.host.video.as_ref() {
                 unsafe { (video.open_gamepad)(event.u32_at(16)) };
             }
+            crate::loader::controller_connected(cpu);
         }
-        EVENT_GAMEPAD_REMOVED => cpu.host.pad.sticks = [[0.0; 2]; 2],
+        EVENT_GAMEPAD_REMOVED => crate::host::joystick::controller_removed(cpu),
         EVENT_GAMEPAD_AXIS => {
             let value = i16::from_le_bytes([event.0[24], event.0[25]]);
             gamepad::set_axis(cpu, event.0[20], value as f32 / i16::MAX as f32);
@@ -1064,6 +1082,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
         hotkeys::STATS => toggle_stats(cpu),
         hotkeys::ANTI_ALIASING => step_anti_aliasing(cpu),
         hotkeys::VSYNC => toggle_vsync(cpu),
+        hotkeys::CONTROLS => setup::run(cpu),
         hotkeys::FULLSCREEN => {
             if let Some(video) = cpu.host.video.as_mut() {
                 video.fullscreen = !video.fullscreen;
@@ -1077,6 +1096,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
 
 /// Reads input and shows the current frame, at most once per display refresh.
 pub fn pump(cpu: &mut Cpu) {
+    crate::host::joystick::tick(cpu);
     let Some(mut video) = cpu.host.video.take() else { return };
     let mut event = Event([0; 128]);
     while unsafe { (video.poll_event)(&mut event) } {
@@ -1213,5 +1233,24 @@ mod tests {
         // A 4:3 picture is placed as before.
         let four_three = Columns { picture: (1920, 1440), first: 0, count: 1920 };
         assert_eq!(four_three.middle_filling((1920, 1080)).0, (240, 0, 1440, 1080));
+    }
+
+    /// GitHub lol2-god-rust #3, in every port: *Actual size* is the picture unscaled, menus
+    /// with black sides too; the mouse still finds the game in it.
+    #[test]
+    fn actual_size_shows_the_picture_unscaled_in_the_middle() {
+        // 1600x1200 on a 2560x1440 display.
+        let picture = Columns { picture: (1600, 1200), first: 0, count: 1600 };
+        assert_eq!(picture.placed((2560, 1440), false, false), (320, 0, 1920, 1440));
+        let area = picture.placed((2560, 1440), false, true);
+        assert_eq!(area, (480, 120, 1600, 1200));
+        assert_eq!(picture.to_game(area, 480.0, 120.0), (0.0, 0.0));
+        assert_eq!(picture.to_game(area, 2080.0, 1320.0), (640.0, 480.0));
+        // A menu of a wide picture stays in its own size; fitted, its columns fill the height.
+        let wide = Columns { picture: (2134, 1200), first: 267, count: 1600 };
+        assert_eq!(wide.placed((2560, 1440), true, true), (213, 120, 2134, 1200));
+        assert_eq!(wide.placed((2560, 1440), true, false), wide.middle_filling((2560, 1440)).0);
+        // A picture larger than the window is fitted.
+        assert_eq!(picture.placed((1280, 720), false, true), (160, 0, 960, 720));
     }
 }

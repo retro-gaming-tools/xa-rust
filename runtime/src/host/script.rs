@@ -2,8 +2,10 @@
 //!
 //! `RECOMP_SCRIPT` holds steps separated by spaces: `wait:SECONDS`, `shot:NAME`
 //! (written to `RECOMP_OUT`), `move:X,Y`, `click:X,Y`, `key:CODE` (a virtual
-//! key), `type:TEXT` (characters, as typed), `fps` (the
+//! key), `hold-key:CODE,1` and `hold-key:CODE,0` (the same key held and let go, in a DOS
+//! program), `type:TEXT` (characters, as typed), `fps` (the
 //! frame rate since the last `fps`), `stick:X,Y` (the left stick, from -1 to 1),
+//! `axis:N,AMOUNT` (any one axis: 0 and 1 the left stick, 2 and 3 the right one),
 //! `pad:south`, `pad:east` or `pad:start` (a controller button), `trigger:rt` or
 //! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS[>OFFSET…]` (prints the
 //! 32-bit value there, in hex, read through pointers on the way), `poke:ADDRESS,VALUE`
@@ -465,6 +467,13 @@ pub fn advance(cpu: &mut Cpu) {
                     crate::host::pc::key(cpu, scancode, false);
                 }
             }
+            // Flying by the keyboard follows a key's press and release, a frame or more apart.
+            "hold-key" => {
+                let (code, down) = value.split_once(',').unwrap_or((value, "1"));
+                if let Some(scancode) = crate::host::dinput::code_of_virtual_key(code.parse().unwrap_or(0)) {
+                    crate::host::pc::key(cpu, scancode, down == "1");
+                }
+            }
             "key" => {
                 let code = value.parse().unwrap_or(0);
                 cpu.host.post((WM_KEYDOWN, code, 0));
@@ -594,13 +603,17 @@ pub fn advance(cpu: &mut Cpu) {
             }
             // Holds a controller axis, numbered as SDL does (0 and 1 the left
             // stick's x and y, 2 and 3 the right's), at a value from -1 to 1,
-            // until another `stick` step moves it.
-            "stick" => {
+            // until another `axis` step moves it.
+            "axis" => {
                 let (axis, amount) = value.split_once(',').unwrap_or((value, "0"));
                 let (axis, amount) = (axis.parse().unwrap_or(0), amount.parse().unwrap_or(0.0));
-                println!("stick {axis} at {amount}");
+                println!("axis {axis} at {amount}");
                 gamepad::set_axis(cpu, axis, amount);
             }
+            // A made-up joystick and its controls (`joystick::script_add`, `script_move`).
+            "joy-add" => super::joystick::script_add(cpu, value),
+            "bind" => super::joystick::script_bind(cpu, value),
+            "joy-axis" | "joy-button" | "joy-hat" => super::joystick::script_move(cpu, name, value),
             // Holds or lets go of a controller button, by SDL's number (0 is
             // south, 1 east, 2 west, 3 north): `hold:0,1` and `hold:0,0`.
             "hold" => {
